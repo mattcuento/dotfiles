@@ -49,6 +49,47 @@ function gh
     end
 end
 
+function jfind --description 'Search my jj commits'
+    argparse 'd/description=' 'days=' h/help -- $argv
+    or return 2
+
+    if set -q _flag_help
+        echo 'Usage: jfind [-d|--description] <message> [days]'
+        echo '       jfind -d <message> [--days <days>]'
+        return
+    end
+
+    set -l message
+    if set -q _flag_description
+        set message $_flag_description
+    else if test (count $argv) -ge 1
+        set message $argv[1]
+        set -e argv[1]
+    else
+        echo 'jfind: a commit description is required' >&2
+        return 2
+    end
+
+    set -l days 365
+    if set -q _flag_days
+        set days $_flag_days
+    else if test (count $argv) -eq 1
+        set days $argv[1]
+    else if test (count $argv) -gt 1
+        echo 'Usage: jfind [-d|--description] <message> [days]' >&2
+        return 2
+    end
+
+    if not string match --quiet --regex '^[1-9][0-9]*$' -- $days
+        echo 'jfind: days must be a positive integer' >&2
+        return 2
+    end
+
+    set message (string replace --all '\\' '\\\\' -- $message)
+    set message (string replace --all '"' '\"' -- $message)
+    jj log --no-graph -r "mine() & description(substring-i:\"$message\") & author_date(after:\"$days days ago\")"
+end
+
 # Additional jj abbreviations adapted from Oliver Nguyen's workflow.
 # Fisher's kapsmudit/plugin-jj provides the rest of the `j*` abbreviations.
 abbr -a -- jab 'jj absorb'
