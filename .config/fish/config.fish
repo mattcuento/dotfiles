@@ -8,6 +8,14 @@ if status is-interactive
     # map them to word movement.
     bind \e\[1\;3D backward-word
     bind \e\[1\;3C forward-word
+
+    # Option+Y: preview the file path under the cursor with bat, then return
+    # to the half-typed command. (Rex's cmd+y Quick Looks paths on screen.)
+    function __preview_file_at_cursor
+        set -lx PAGER "bat --paging=always"
+        __fish_preview_current_file
+    end
+    bind alt-y __preview_file_at_cursor
 end
 
 abbr -a -- vim nvim

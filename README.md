@@ -9,7 +9,7 @@ root-level files) into place.
 | Area       | Tool                     | Config location                    |
 | ---------- | ------------------------ | ---------------------------------- |
 | Shell      | **fish** + **Starship**      | `.config/fish/`, `.config/starship.toml` |
-| Multiplexer| **Rex** (Superlogical)   | Default keybindings (no config tracked) |
+| Multiplexer| **Rex** (Superlogical)   | `.config/rex/init.lua`             |
 | VCS        | **git** + **jujutsu (jj)** | `.gitconfig`, `.config/jj/config.toml` |
 | Editor     | **Neovim** (LazyVim)     | `.config/nvim/`                    |
 | Terminal   | **Ghostty**              | `.config/ghostty/`                 |
@@ -37,6 +37,8 @@ dotfiles/
     ├── k9s/
     │   ├── config.yaml
     │   └── skins/
+    ├── rex/
+    │   └── init.lua            # key bindings + scratch pane action
     ├── ghostty/
     │   ├── config
     │   └── shaders/
@@ -86,6 +88,7 @@ mkdir -p ~/.claude/skills ~/.codex/skills
 ln -s ~/.dotfiles/.config/fish ~/.config/fish
 ln -s ~/.dotfiles/.config/starship.toml ~/.config/starship.toml
 ln -s ~/.dotfiles/.config/ghostty ~/.config/ghostty
+ln -s ~/.dotfiles/.config/rex ~/.config/rex
 ln -s ~/.dotfiles/.config/jj ~/.config/jj
 ln -s ~/.dotfiles/.config/k9s ~/.config/k9s
 ln -s ~/.dotfiles/.config/nvim ~/.config/nvim
@@ -169,7 +172,8 @@ configured by `.config/starship.toml`.
 Plugins pulled in via `fish_plugins`: `fisher`, `patrickf1/fzf.fish`,
 `catppuccin/fish` (theme), `jhillyerd/plugin-git`, `kapsmudit/plugin-jj`.
 
-`config.fish` sets up zoxide, option-key word navigation, and abbreviations (`vim→nvim`, `ls→eza`, `cat→bat`,
+`config.fish` sets up zoxide, option-key word navigation, an `Opt+Y` file
+preview (path under the cursor, shown with `bat`), and abbreviations (`vim→nvim`, `ls→eza`, `cat→bat`,
 `cd→z`, `grep→rg`, plus `cargo nextest` and `kubectl` shortcuts).
 
 ### jj + git (`.config/jj/config.toml`, `.gitconfig`)
@@ -218,23 +222,35 @@ are listed as commented-out lines to switch between. Custom shaders live in
 `.config/ghostty/shaders/` and are included automatically by the directory
 symlink; the active shader is selected with `custom-shader` in `config`.
 
-### Rex (terminal multiplexer)
+### Rex (`.config/rex/init.lua`)
 
-[Rex](https://www.superlogical.com/rex) replaces zellij/tmux for sessions,
-tabs, and panes. It runs on its **default keybindings**, so there is no config
-to track (`~/.config/rex/init.lua` is empty). Handy defaults:
+[Rex](https://www.superlogical.com/rex) handles sessions, tabs, and panes.
+`init.lua` adds a small set of bindings on top of Rex's defaults. The modifiers
+are variables at the top (`SPLIT = "cmd"`, `NAV = "alt"`), so a whole group can
+be moved by changing one line. Rex doesn't watch the file: run
+`rex config check && rex config reload` after editing.
 
 | Keys | Action |
 | ---- | ------ |
-| `Opt+Cmd+Arrows` | Focus pane in a direction |
-| `Cmd+]` / `Cmd+[` | Next / previous pane |
-| `Cmd+D` / `Shift+Cmd+D` | Split right / down (`Cmd+Enter` best fit) |
+| `Cmd+R` / `Cmd+L` / `Cmd+U` / `Cmd+D` | Split right / left / up / down |
+| `Opt+H/J/K/L` | Focus pane in a direction |
+| `Opt+Shift+H/J/K/L` | Resize pane (5% per press) |
+| `Opt+I` / `Opt+O` | Move tab backward / forward |
+| `Opt+R` / `Opt+Shift+R` | Rename tab / session |
+| `Cmd+Z` | Toggle a persistent floating scratch shell (one per tab) |
+
+Useful Rex defaults that are left as-is:
+
+| Keys | Action |
+| ---- | ------ |
+| `Cmd+P` | Go to anything (panes, tabs, sessions) |
+| `Cmd+K` | Switch session |
+| `Shift+Cmd+P` | Command palette (every action, plus rebinding with `Cmd+Return`) |
+| `Opt+Cmd+Arrows`, `Cmd+]` / `Cmd+[` | Focus pane by direction / in order |
 | `Shift+Cmd+Enter` | Zoom pane |
 | `Cmd+T`, `Cmd+1-9` | New tab, go to tab |
 | `Cmd+W` / `Shift+Cmd+T` | Close / reopen pane |
-| `Cmd+P` | Go to anything (panes, tabs, sessions) |
-
-Resize, rename, and everything else are in the command palette.
+| `Cmd+Y` | Quick Look file paths and links on screen |
 
 ### Keyboard
 
