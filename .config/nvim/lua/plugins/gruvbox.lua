@@ -1,6 +1,7 @@
 return {
     -- add gruvbox
-    { "ellisonleao/gruvbox.nvim" },
+    -- transparent_mode: draw no background so Rex's transparent theme shows through.
+    { "ellisonleao/gruvbox.nvim", opts = { transparent_mode = true } },
 
     {
         "cormacrelf/dark-notify",

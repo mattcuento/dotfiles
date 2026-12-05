@@ -186,8 +186,8 @@ ID, safe to commit).
 ### Neovim (`.config/nvim/`) — LazyVim
 
 Standard [LazyVim](https://www.lazyvim.org/) layout: `lua/config/` for core
-settings, `lua/plugins/` for plugin specs (gruvbox, mini, multicursor,
-obsidian, ...). `lazy-lock.json` pins versions; plugin data lives in
+settings, `lua/plugins/` for plugin specs (gruvbox, multicursor, obsidian,
+smart-splits, ...). `lazy-lock.json` pins versions; plugin data lives in
 `~/.local/share/nvim/` (outside this repo).
 
 **LazyVim extras enabled** (in `lazyvim.json`):
@@ -195,6 +195,7 @@ obsidian, ...). `lazy-lock.json` pins versions; plugin data lives in
 | Category | Extra                | What it adds                          |
 | -------- | -------------------- | ------------------------------------- |
 | AI       | `ai.claudecode`      | Claude Code integration               |
+| Coding   | `coding.mini-surround` | Surround text objects (`gsa`/`gsd`/`gsr`) |
 | Editor   | `editor.dial`        | Smart increment/decrement (`<C-a>/<C-x>`) |
 | Editor   | `editor.fzf`         | fzf-lua as the fuzzy finder           |
 | Editor   | `editor.inc-rename`  | Incremental LSP rename with live preview |
@@ -215,6 +216,14 @@ obsidian, ...). `lazy-lock.json` pins versions; plugin data lives in
 
 Manage these with `:LazyExtras` inside Neovim.
 
+gruvbox runs with `transparent_mode = true`, so Rex's transparent background
+shows through. `Opt+h/j/k/l` (move) and `Opt+Shift+h/j/k/l` (resize) go
+through [smart-splits.nvim](https://github.com/smart-splits-nvim/smart-splits.nvim)
+with the [Rex backend](https://github.com/rawnly/smart-splits-backend-rex), so
+Neovim splits and Rex panes behave as one grid. The maps are set on `VeryLazy`
+so they win over LazyVim's `Opt+j/k` line moves (visual-mode `Opt+j/k` still
+moves selections).
+
 ### Ghostty (`.config/ghostty/`)
 
 Fira Code Mono, size 12, `copy-on-select`, `macos-option-as-alt`. Extra themes
@@ -233,11 +242,15 @@ be moved by changing one line. Rex doesn't watch the file: run
 | Keys | Action |
 | ---- | ------ |
 | `Cmd+R` / `Cmd+L` / `Cmd+U` / `Cmd+D` | Split right / left / up / down |
-| `Opt+H/J/K/L` | Focus pane in a direction |
-| `Opt+Shift+H/J/K/L` | Resize pane (5% per press) |
+| `Opt+H/J/K/L` | Focus pane in a direction (crosses into Neovim splits) |
+| `Opt+Shift+H/J/K/L` | Resize pane, 5% per press (Neovim splits too) |
 | `Opt+I` / `Opt+O` | Move tab backward / forward |
 | `Opt+R` / `Opt+Shift+R` | Rename tab / session |
 | `Cmd+Z` | Toggle a persistent floating scratch shell (one per tab) |
+
+`Opt+hjkl` use the actions from smart-splits-backend-rex, loaded from its
+lazy.nvim checkout (`~/.local/share/nvim/lazy/`); if it isn't installed they
+fall back to plain Rex focus/resize. Open Neovim once on a new machine first.
 
 Useful Rex defaults that are left as-is:
 

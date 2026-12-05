@@ -17,10 +17,28 @@ for key, dir in pairs({ r = "right", l = "left", u = "up", d = "down" }) do
   rex.bind(SPLIT .. "+" .. key, "pane.split", { direction = dir })
 end
 
--- Focus and resize with hjkl.
+-- Focus and resize with hjkl, shared with Neovim via smart-splits.nvim:
+-- when Neovim is the foreground process the key is handed to it (it moves
+-- between its own splits and calls back into Rex at the edge); otherwise Rex
+-- moves/resizes panes. The Rex half of the backend is loaded from lazy.nvim's
+-- checkout (see .config/nvim/lua/plugins/smart-splits.lua). Without it, fall
+-- back to plain Rex focus/resize.
+local SMART_SPLITS = os.getenv("HOME")
+  .. "/.local/share/nvim/lazy/smart-splits-backend-rex/rex/lua/smart-splits-rex/init.lua"
+local ok, smart_splits = pcall(dofile, SMART_SPLITS)
+if ok then
+  smart_splits.setup({ resize_amount = RESIZE_STEP })
+end
+
 for key, dir in pairs(DIRS) do
-  rex.bind(NAV .. "+" .. key, "pane.focus", { direction = dir })
-  rex.bind(NAV .. "+shift+" .. key, "pane.resize", { direction = dir, amount = RESIZE_STEP })
+  local focus, resize = NAV .. "+" .. key, NAV .. "+shift+" .. key
+  if ok then
+    rex.bind(focus, "smart_splits_focus", { direction = dir, key = focus })
+    rex.bind(resize, "smart_splits_resize", { direction = dir, key = resize, amount = RESIZE_STEP })
+  else
+    rex.bind(focus, "pane.focus", { direction = dir })
+    rex.bind(resize, "pane.resize", { direction = dir, amount = RESIZE_STEP })
+  end
 end
 
 -- Move the current tab backward / forward.
