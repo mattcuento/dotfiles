@@ -38,7 +38,8 @@ dotfiles/
     │   ├── config.yaml
     │   └── skins/
     ├── rex/
-    │   └── init.lua            # key bindings + scratch pane action
+    │   ├── init.lua            # key bindings, scratch pane, agent tab
+    │   └── tab-status.lua      # rex-tab-status (agent status emoji on tabs)
     ├── ghostty/
     │   ├── config
     │   └── shaders/
@@ -111,6 +112,13 @@ gh extension install dlvhdr/gh-dash
 
 # 8. Import the latest encrypted .rayconfig backup in Raycast
 # Raycast → Settings → Advanced → Import
+
+# 9. Start the rex-tab-status listener (Rex must be running). init.lua and
+#    tab-status.lua are already tracked; this adds the launchd agent and
+#    refreshes both files in place (no diff if nothing changed upstream).
+#    Install Node via nvm and Gemini CLI first so it also adds the Gemini hooks.
+npm install -g @google/gemini-cli
+curl -fsSL https://raw.githubusercontent.com/mvwi/rex-tab-status/v2/install.sh | sh -s -- --key ctrl+cmd+u
 ```
 
 ### Language toolchains
@@ -247,10 +255,37 @@ be moved by changing one line. Rex doesn't watch the file: run
 | `Opt+I` / `Opt+O` | Move tab backward / forward |
 | `Opt+R` / `Opt+Shift+R` | Rename tab / session |
 | `Cmd+Z` | Toggle a persistent floating scratch shell (one per tab) |
+| `Ctrl+Cmd+T` | New agent tab: `claude` left, shell right, in the focused pane's directory |
+| `Ctrl+Cmd+U` | Toggle Tab Seen (rex-tab-status) |
 
 `Opt+hjkl` use the actions from smart-splits-backend-rex, loaded from its
 lazy.nvim checkout (`~/.local/share/nvim/lazy/`); if it isn't installed they
 fall back to plain Rex focus/resize. Open Neovim once on a new machine first.
+
+#### rex-tab-status (`.config/rex/tab-status.lua`)
+
+[rex-tab-status](https://github.com/mvwi/rex-tab-status) prefixes each tab name
+with the most urgent agent state in it: ⏳ working, ✋ needs approval,
+❓ question, 🔑 login, ❌ failed, ✅ finished and unseen. Claude Code, Codex
+and OpenCode report state natively; Gemini CLI uses a Gemini extension
+(`~/.gemini/extensions/rex-tab-status`) that its installer adds.
+
+The block between the `-- rex-tab-status: begin/end` markers at the bottom of
+`init.lua` is managed by its installer, so don't hand-edit it. Pieces that live
+outside this repo, and that step 9 of the setup recreates:
+
+- launchd agent `io.github.mvwi.rex-tab-status`
+  (`~/Library/LaunchAgents/`), which runs `rex do tab-status.lua --all`
+- seen state and log in `~/.local/state/rex/tab-status.{json,log}`
+- the Gemini extension
+
+The default `Cmd+U` key clashes with split-up here, hence `--key ctrl+cmd+u`.
+Check it's healthy with
+`launchctl print gui/$(id -u)/io.github.mvwi.rex-tab-status | grep state`.
+After editing the emoji tables in `tab-status.lua`, run `rex config reload` and
+`launchctl kickstart -k gui/$(id -u)/io.github.mvwi.rex-tab-status`. Remove it
+all with the same `curl … | sh -s -- --uninstall` (this also strips the
+`init.lua` block and deletes `tab-status.lua`, so commit afterward).
 
 Useful Rex defaults that are left as-is:
 
