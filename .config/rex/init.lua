@@ -89,3 +89,48 @@ rex.action({
 })
 
 rex.bind("cmd+z", "scratch_toggle")
+
+-- Agent tab: ctrl+cmd+t opens a new tab with claude on the left and a shell on the
+-- right, both in the directory of the focused pane's foreground process.
+local TERMINAL = "com.superlogical.terminal"
+local SHELL = "com.superlogical.terminal.shell"
+
+local function focused_cwd(block_id)
+  if not block_id then return nil end
+  local p = rex.block.call(TERMINAL, "process", { block_id = block_id })
+  if p and p.foreground and p.foreground.cwd then return p.foreground.cwd end
+  local d = rex.block.call(TERMINAL, "pwd", { block_id = block_id })
+  if d and d.pwd then
+    return (d.pwd:gsub("^file://[^/]*", ""):gsub("%%(%x%x)", function(h)
+      return string.char(tonumber(h, 16))
+    end))
+  end
+end
+
+rex.action({
+  name = "agent_tab",
+  title = "New Agent Tab",
+  description = "New tab: claude on the left, a shell on the right, in the focused pane's directory.",
+  run = function(ctx)
+    local cwd = focused_cwd(ctx.block_id) or os.getenv("HOME")
+    local w, err = rex.session.new_window({
+      focus = true,
+      layout = rex.layout.horizontal(0.5,
+        rex.layout.block({ flavor = SHELL, options = { cwd = cwd, command = { "claude" } } }),
+        rex.layout.block({ flavor = SHELL, options = { cwd = cwd } })),
+    })
+    if err ~= nil then error(err, 0) end
+    -- focus = true only moves the server's active tab; Rex.app keeps its own
+    -- tab selection, so ask the app that pressed the key to show the new tab.
+    -- (pcall: run from the CLI there may be no client to ask.)
+    local queued = pcall(rex.client.queue, "session.select",
+      { session_id = ctx.session_id, window_id = w.window_id })
+    return { window_id = w.window_id, block_ids = w.block_ids, cwd = cwd, selected = queued }
+  end,
+})
+
+rex.bind("ctrl+cmd+t", "agent_tab")
+-- rex-tab-status: begin (managed by install.sh)
+require("tab-status")
+rex.bind("ctrl+cmd+u", "tab_seen_toggle")
+-- rex-tab-status: end
