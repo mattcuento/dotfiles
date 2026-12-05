@@ -9,7 +9,7 @@ root-level files) into place.
 | Area       | Tool                     | Config location                    |
 | ---------- | ------------------------ | ---------------------------------- |
 | Shell      | **fish** + **Starship**      | `.config/fish/`, `.config/starship.toml` |
-| Multiplexer| **zellij**               | `.config/zellij/config.kdl`        |
+| Multiplexer| **Rex** (Superlogical)   | Default keybindings (no config tracked) |
 | VCS        | **git** + **jujutsu (jj)** | `.gitconfig`, `.config/jj/config.toml` |
 | Editor     | **Neovim** (LazyVim)     | `.config/nvim/`                    |
 | Terminal   | **Ghostty**              | `.config/ghostty/`                 |
@@ -17,9 +17,6 @@ root-level files) into place.
 | GitHub CLI | **gh**                   | `.config/gh/`                      |
 | AI skills  | **Claude + Codex**       | `.claude/skills/`, `.codex/skills/` |
 | Launcher   | **Raycast**              | Encrypted settings export (not tracked) |
-
-> Migrated from a zsh + tmux + iTerm2 + hand-rolled Neovim setup. Legacy
-> configs are intentionally omitted from the current root snapshot.
 
 ## Structure
 
@@ -35,8 +32,6 @@ dotfiles/
     │   ├── config.fish
     │   └── fish_plugins        # fisher plugin manifest
     ├── starship.toml           # shell prompt
-    ├── zellij/
-    │   └── config.kdl
     ├── jj/
     │   └── config.toml
     ├── k9s/
@@ -66,11 +61,12 @@ xcode-select --install
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 
 # 2. Core tools required by these dotfiles
-brew install fish starship zellij jj jjui neovim gh \
+brew install fish starship jj jjui neovim gh \
              fzf zoxide eza bat ripgrep fd jq fx \
              gnupg pinentry-mac stylua tuicr cormacrelf/tap/dark-notify \
              bottom shfmt shellcheck yq dust direnv mergiraf
 brew install --cask ghostty raycast bitwarden font-fira-code-nerd-font codex
+# Rex (terminal multiplexer): install Rex.app from https://www.superlogical.com/rex
 
 # 3. Install Pi
 curl -fsSL https://pi.dev/install.sh | sh
@@ -93,7 +89,6 @@ ln -s ~/.dotfiles/.config/ghostty ~/.config/ghostty
 ln -s ~/.dotfiles/.config/jj ~/.config/jj
 ln -s ~/.dotfiles/.config/k9s ~/.config/k9s
 ln -s ~/.dotfiles/.config/nvim ~/.config/nvim
-ln -s ~/.dotfiles/.config/zellij ~/.config/zellij
 ln -s ~/.dotfiles/.config/gh/config.yml ~/.config/gh/config.yml
 ln -s ~/.dotfiles/.config/gh-dash ~/.config/gh-dash
 ln -s ~/.dotfiles/.gitconfig ~/.gitconfig
@@ -101,7 +96,6 @@ ln -s ~/.dotfiles/.claude/skills/gh-stack ~/.claude/skills/gh-stack
 ln -s ~/.dotfiles/.claude/skills/jj ~/.claude/skills/jj
 ln -s ~/.dotfiles/.codex/skills/gh-stack ~/.codex/skills/gh-stack
 ln -s ~/.dotfiles/.codex/skills/jj ~/.codex/skills/jj
-ln -s ~/.dotfiles/.codex/skills/tuicr ~/.codex/skills/tuicr
 
 # 6. Install fish plugins (fisher reads fish_plugins)
 curl -sL https://raw.githubusercontent.com/jorgebucaran/fisher/main/functions/fisher.fish | source
@@ -155,7 +149,7 @@ brew install --cask gcloud-cli
 brew install --cask google-chrome claude-code@latest
 ```
 
-That's it — Fish, Starship, `git`, `jj`, Zellij, and Ghostty are configured the
+That's it — Fish, Starship, `git`, `jj`, and Ghostty are configured the
 moment their symlinks exist. `.gitignore` keeps the plugin/runtime files those
 tools write back (fisher plugins, `jj/repos/`, nvim data) out of version
 control.
@@ -175,13 +169,8 @@ configured by `.config/starship.toml`.
 Plugins pulled in via `fish_plugins`: `fisher`, `patrickf1/fzf.fish`,
 `catppuccin/fish` (theme), `jhillyerd/plugin-git`, `kapsmudit/plugin-jj`.
 
-`config.fish` sets up zoxide, option-key word navigation (tuned to avoid
-colliding with zellij), and abbreviations (`vim→nvim`, `ls→eza`, `cat→bat`,
+`config.fish` sets up zoxide, option-key word navigation, and abbreviations (`vim→nvim`, `ls→eza`, `cat→bat`,
 `cd→z`, `grep→rg`, plus `cargo nextest` and `kubectl` shortcuts).
-
-### Zellij (`.config/zellij/config.kdl`)
-
-`*.bak` backups that zellij writes next to the config are gitignored.
 
 ### jj + git (`.config/jj/config.toml`, `.gitconfig`)
 
@@ -228,6 +217,24 @@ Fira Code Mono, size 12, `copy-on-select`, `macos-option-as-alt`. Extra themes
 are listed as commented-out lines to switch between. Custom shaders live in
 `.config/ghostty/shaders/` and are included automatically by the directory
 symlink; the active shader is selected with `custom-shader` in `config`.
+
+### Rex (terminal multiplexer)
+
+[Rex](https://www.superlogical.com/rex) replaces zellij/tmux for sessions,
+tabs, and panes. It runs on its **default keybindings**, so there is no config
+to track (`~/.config/rex/init.lua` is empty). Handy defaults:
+
+| Keys | Action |
+| ---- | ------ |
+| `Opt+Cmd+Arrows` | Focus pane in a direction |
+| `Cmd+]` / `Cmd+[` | Next / previous pane |
+| `Cmd+D` / `Shift+Cmd+D` | Split right / down (`Cmd+Enter` best fit) |
+| `Shift+Cmd+Enter` | Zoom pane |
+| `Cmd+T`, `Cmd+1-9` | New tab, go to tab |
+| `Cmd+W` / `Shift+Cmd+T` | Close / reopen pane |
+| `Cmd+P` | Go to anything (panes, tabs, sessions) |
+
+Resize, rename, and everything else are in the command palette.
 
 ### Keyboard
 
@@ -303,6 +310,5 @@ jj git push -b main
 - Fisher-installed fish files (reinstall with `fisher update`)
 - Neovim plugin data (`~/.local/share/nvim/`)
 - jj per-repo state (`.config/jj/repos/`)
-- Zellij `*.bak` backups
 - Raycast runtime data and access tokens (migrate with encrypted export/import)
 - Secrets / auth tokens (gh stores its token in the system keychain)

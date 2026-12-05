@@ -6,8 +6,8 @@ font-size = 12
 copy-on-select = clipboard
 macos-option-as-alt = true
 
-# Preserve Option+Left/Right as modified arrow keys. Ghostty's defaults emit
-# Esc-b/Esc-f, which collide with Zellij's global Alt bindings.
+# Send Option+Left/Right as modified arrow keys (instead of Ghostty's default
+# Esc-b/Esc-f); fish and nvim map these to word movement.
 keybind = alt+arrow_left=text:\x1b[1;3D
 keybind = alt+arrow_right=text:\x1b[1;3C
 

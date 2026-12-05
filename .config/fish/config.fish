@@ -4,8 +4,8 @@ if status is-interactive
     # Commands to run in interactive sessions can go here
     zoxide init fish | source
 
-    # Ghostty sends Option+arrows as modified arrow sequences so Zellij can
-    # distinguish them from its Alt-b/Alt-f shortcuts.
+    # Option+Left/Right arrive as modified arrow sequences (see Ghostty config);
+    # map them to word movement.
     bind \e\[1\;3D backward-word
     bind \e\[1\;3C forward-word
 end

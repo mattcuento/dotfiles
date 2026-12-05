@@ -40,8 +40,8 @@ vim.keymap.set({ "n", "v" }, "<leader>x", '"_d', { desc = "Delete without yankin
 vim.keymap.set("n", "<leader>bn", ":bnext<CR>", { desc = "Next buffer" })
 vim.keymap.set("n", "<leader>bp", ":bprevious<CR>", { desc = "Previous buffer" })
 
--- macOS-style Option+Left/Right word navigation. Ghostty sends these as
--- modified arrow sequences so they do not collide with Zellij's Alt keys.
+-- macOS-style Option+Left/Right word navigation. The terminal sends these as
+-- modified arrow sequences.
 vim.keymap.set({ "n", "x" }, "<A-Left>", "b", { desc = "Previous word" })
 vim.keymap.set({ "n", "x" }, "<A-Right>", "w", { desc = "Next word" })
 vim.keymap.set({ "i", "c" }, "<A-Left>", "<C-Left>", { desc = "Previous word" })

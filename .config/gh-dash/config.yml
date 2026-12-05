@@ -81,15 +81,6 @@ defaults:
         width: 20
         hidden: true
   refetchIntervalMinutes: 30
-keybindings:
-  prs:
-    - key: C
-      name: code review (tuicr)
-      command: >
-        zellij run --floating --close-on-exit
-        --width 90% --height 90% --x 5% --y 5%
-        --name "tuicr {{.RepoName}}#{{.PrNumber}}"
-        -- tuicr pr "{{.RepoName}}#{{.PrNumber}}"
 repoPaths: {}
 theme:
   colors:
