@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Copy these dotfiles to a remote Linux machine over ssh and set it up with
+# fish, the usual tools, and the same config (see remote/setup.sh).
+#
+# Usage: bin/provision-remote SSH_TARGET
+#   SSH_TARGET is anything ssh accepts: an alias from ~/.ssh/config or user@host.
+#
+# Only files tracked by version control are copied, so ignored files in this
+# directory (credentials, app state) never leave this machine. ssh runs without
+# agent or X11 forwarding and never prompts.
+
+set -euo pipefail
+
+if [ $# -ne 1 ] || [[ $1 == -* ]]; then
+	echo "usage: $(basename "$0") SSH_TARGET" >&2
+	exit 2
+fi
+target=$1
+repo=$(cd "$(dirname "$0")/.." && pwd)
+ssh_opts=(-a -x -o BatchMode=yes -o ConnectTimeout=10)
+
+cd "$repo"
+if [ -d .jj ]; then
+	list_files() { jj file list --no-pager; }
+else
+	list_files() { git ls-files; }
+fi
+
+echo "==> checking ssh to $target"
+ssh "${ssh_opts[@]}" "$target" true
+
+echo "==> copying tracked dotfiles to $target:~/.dotfiles"
+# COPYFILE_DISABLE and --no-xattrs keep macOS metadata out of the archive.
+list_files | COPYFILE_DISABLE=1 tar --no-xattrs -czf - -T - |
+	ssh "${ssh_opts[@]}" "$target" '
+		set -eu
+		rm -rf ~/.dotfiles.incoming
+		mkdir -m 700 ~/.dotfiles.incoming
+		tar -xzf - -C ~/.dotfiles.incoming
+		rm -rf ~/.dotfiles.previous
+		if [ -d ~/.dotfiles ]; then mv ~/.dotfiles ~/.dotfiles.previous; fi
+		mv ~/.dotfiles.incoming ~/.dotfiles
+		rm -rf ~/.dotfiles.previous
+	'
+
+echo "==> running remote/setup.sh on $target"
+ssh "${ssh_opts[@]}" "$target" 'bash ~/.dotfiles/remote/setup.sh'

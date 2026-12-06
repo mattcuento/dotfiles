@@ -3,7 +3,7 @@
 format = """
 [](color_orange)\
 $os\
-$username\
+$hostname\
 [](bg:color_yellow fg:color_orange)\
 $directory\
 [](fg:color_yellow bg:color_aqua)\
@@ -56,11 +56,13 @@ Redhat = "󱄛"
 RedHatEnterprise = "󱄛"
 Pop = ""
 
-[username]
-show_always = true
-style_user = "bg:color_orange fg:color_fg0"
-style_root = "bg:color_orange fg:color_fg0"
-format = '[ $user ]($style)'
+# The machine name, in place of the user name. It shows everywhere, not just
+# over ssh: Rex terminals on a remote host aren't ssh sessions.
+[hostname]
+ssh_only = false
+trim_at = "."
+style = "bold bg:color_orange fg:color_fg0"
+format = '[ $hostname ]($style)'
 
 [directory]
 style = "fg:color_fg0 bg:color_yellow"

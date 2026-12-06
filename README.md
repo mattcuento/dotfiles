@@ -165,6 +165,48 @@ moment their symlinks exist. `.gitignore` keeps the plugin/runtime files those
 tools write back (fisher plugins, `jj/repos/`, nvim data) out of version
 control.
 
+## Remote Linux machines
+
+To make a devbox or VM feel like the Mac (fish, Starship, jj, nvim with the
+same plugins, fzf, zoxide, eza, bat, rg, fd, direnv, dust, bottom), run this
+from the Mac:
+
+```bash
+bin/provision-remote SSH_TARGET    # an ~/.ssh/config alias or user@host
+```
+
+It's safe to run again, and it's the way to refresh a box after changing the
+dotfiles. It needs Linux (arm64 or x86-64), `curl`, and ssh access that doesn't
+prompt.
+
+What it does:
+
+- Copies only the files version control tracks to `~/.dotfiles` on the
+  remote, so ignored credentials and app state never leave the Mac. It uses
+  plain ssh with agent and X11 forwarding off.
+- Runs `remote/setup.sh` there:
+  - installs [mise](https://mise.jdx.dev) at a pinned version and SHA-256
+  - installs the tools in `remote/mise.toml`, pinned and checksum-locked by
+    `remote/mise.lock`
+  - installs git from apt if it's missing and sudo needs no password
+  - symlinks the fish, Starship, jj, nvim, and mise config
+  - restores nvim plugins from `lazy-lock.json`
+- Keeps bash as the login shell, so scripts, `bash -lc`, Mutagen, and
+  `ssh host cmd` behave as before. Interactive shells switch to fish from
+  `~/.bashrc`. Set `NO_FISH=1` to stay in bash.
+- Turns off git and jj commit signing on the remote. The GPG private key stays
+  on the Mac; never copy it or forward gpg-agent to a shared machine.
+- Moves anything it would replace to `~/.dotfiles-backup/` instead of
+  deleting it.
+
+To bump a tool, see the comment at the top of `remote/mise.toml`. To bump
+mise itself:
+
+1. Download `SHASUMS256.asc` for the new release.
+2. Verify its signature against the mise release key
+   `24853EC9F655CE80B48E6C3A8B81C9D17413A06D`.
+3. Update `MISE_VERSION` and the two hashes in `remote/setup.sh`.
+
 ## Per-tool notes
 
 ### Fish (`.config/fish/`)

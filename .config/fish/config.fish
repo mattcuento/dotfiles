@@ -1,3 +1,8 @@
+# Remote Linux machines get their tools from mise (see remote/setup.sh).
+if test (uname) = Linux
+    fish_add_path -g ~/.local/bin ~/.local/share/mise/shims ~/.cargo/bin
+end
+
 starship init fish | source
 
 if status is-interactive

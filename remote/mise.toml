@@ -1,0 +1,31 @@
+# Tools for remote Linux machines, installed by remote/setup.sh with mise.
+# The Mac gets the same tools from Homebrew (see README.md).
+#
+# Every tool comes from the aqua backend: prebuilt release binaries. mise.lock
+# (next to this file) pins each download's URL and SHA-256 for linux-arm64 and
+# linux-x64, and `locked` makes installs use only those entries.
+#
+# To bump a tool: change its version here, run bin/provision-remote against a
+# box (it fails on the stale lock), then on that box run
+#   mise lock -g --platform linux-arm64,linux-x64
+# and copy ~/.config/mise/mise.lock back over remote/mise.lock. Review the diff.
+
+[settings]
+lockfile = true
+locked = true
+paranoid = true
+
+[tools]
+"aqua:fish-shell/fish-shell" = "4.9.3"
+"aqua:starship/starship" = "1.27.0"
+"aqua:jj-vcs/jj" = "0.48.0"
+"aqua:neovim/neovim" = "0.12.7"
+"aqua:junegunn/fzf" = "0.75.0"
+"aqua:ajeetdsouza/zoxide" = "0.11.0"
+"aqua:eza-community/eza" = "0.23.5"
+"aqua:sharkdp/bat" = "0.27.0"
+"aqua:BurntSushi/ripgrep" = "16.0.0"
+"aqua:sharkdp/fd" = "10.5.2"
+"aqua:direnv/direnv" = "2.38.2"
+"aqua:bootandy/dust" = "1.2.8"
+"aqua:ClementTsang/bottom" = "0.15.0"
