@@ -5,6 +5,7 @@
 local SPLIT = "cmd"  -- splits:           SPLIT + r/l/u/d
 local NAV   = "alt"  -- focus:            NAV + h/j/k/l
                      -- resize:           NAV + shift + h/j/k/l
+                     -- switch tab:       NAV + [ / NAV + ]
                      -- move tab:         NAV + i / NAV + o
                      -- rename tab/session: NAV + r / NAV + shift + r
 local RESIZE_STEP = 5 -- percent per press
@@ -41,6 +42,10 @@ for key, dir in pairs(DIRS) do
   end
 end
 
+-- Switch to the previous / next tab.
+rex.bind(NAV .. "+[", "client.tab.previous")
+rex.bind(NAV .. "+]", "client.tab.next")
+
 -- Move the current tab backward / forward.
 rex.bind(NAV .. "+i", "client.tab.move", { direction = "backward" })
 rex.bind(NAV .. "+o", "client.tab.move", { direction = "forward" })
@@ -49,46 +54,19 @@ rex.bind(NAV .. "+o", "client.tab.move", { direction = "forward" })
 rex.bind(NAV .. "+r", "client.tab.rename")
 rex.bind(NAV .. "+shift+r", "session.rename")
 
--- Scratch pane: one persistent floating shell per tab, toggled with cmd+z.
--- First press creates it; later presses hide it (minimize) or bring it back,
--- so its shell and history survive between uses.
-local SCRATCH = "scratch"
+-- New floating pane on cmd+alt+p, matching Rex's other floating shortcuts
+-- (cmd+alt+m minimize, etc.) instead of the default ctrl+cmd+p.
+rex.unbind("ctrl+cmd+p")
+rex.bind("cmd+alt+p", "pane.new_floating")
 
-rex.action({
-  name = "scratch_toggle",
-  title = "Toggle Scratch Pane",
-  run = function(ctx)
-    local view = rex.session.view({})
-    local window
-    for _, w in ipairs(view.windows) do
-      if w.window_id == view.active_window_id then window = w end
-    end
-    if not window then return end
-
-    for _, layer in ipairs(window.layers or {}) do
-      for _, b in ipairs(layer.blocks or {}) do
-        if b.label == SCRATCH then
-          local hidden = layer.state == "minimized"
-          if hidden or window.focused_block_id ~= b.block_id then
-            rex.session.set_layer_state({ layer_id = layer.layer_id, state = "normal", focus = true })
-          else
-            rex.session.set_layer_state({ layer_id = layer.layer_id, state = "minimized" })
-          end
-          return
-        end
-      end
-    end
-
-    rex.session.new_layer({
-      window_id = window.window_id,
-      bounds = { 0.1, 0.1, 0.8, 0.8 },
-      layout = rex.layout.block({ flavor = "com.superlogical.terminal.shell", label = SCRATCH }),
-      focus = true,
-    })
-  end,
-})
-
-rex.bind("cmd+z", "scratch_toggle")
+-- Remove Rex's default keys for actions rebound above, so each action has one key.
+for _, key in ipairs({
+  "shift+cmd+d", "shift+cmd+left", "shift+cmd+up",                -- splits (SPLIT + r/l/u/d)
+  "alt+cmd+left", "alt+cmd+right", "alt+cmd+up", "alt+cmd+down",  -- focus (NAV + h/j/k/l)
+  "ctrl+shift+up", "ctrl+shift+down",                             -- move tab (NAV + i/o)
+}) do
+  rex.unbind(key)
+end
 
 -- Agent tab: ctrl+cmd+t opens a new tab with claude on the left and a shell on the
 -- right, both in the directory of the focused pane's foreground process.
