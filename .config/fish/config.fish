@@ -126,7 +126,6 @@ abbr -a -- j-6 'jj prev 6'
 # Abbreviations for nextest
 alias ct='cargo nextest run'
 alias ctp='cargo nextest run -p'
-alias ctdd='cargo nextest run --no-fail-fast --no-capture -p tpuf-engine --test=datadriven_tests'
 alias k=kubectl
 
 set -gx KUBE_EDITOR nvim
