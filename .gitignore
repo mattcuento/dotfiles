@@ -36,6 +36,7 @@
 !.claude/skills/gh-stack/
 !.claude/skills/jj/
 !.claude/skills/termviz/
+!.claude/skills/rex-remote-dev/
 
 .codex/*
 !.codex/skills/
