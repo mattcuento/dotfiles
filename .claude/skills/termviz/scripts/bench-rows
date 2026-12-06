@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""bench-rows: turn benchmark / metrics output into tidy CSV rows (one measurement per row) for tviz.
+
+usage: bench-rows [--format NAME] [--adapters DIR] [--list] [LABEL=]FILE ...
+
+Built-in formats (what tviz itself reads):
+  csv / tsv         already rows                           -> source,<original columns>
+  jsonl, records    JSON lines, [{...}], {"rows": [...]}   -> source,<keys>
+  datadog           MCP get_datadog_metric output (raw or binned, with or without <JSON_DATA>),
+                    v1 /query, v2 timeseries               -> source,ts,series,value[,min,max]
+
+Tool-specific shapes come from adapters: every *.py in ~/.claude/skills/*/termviz-adapters/,
+in $TERMVIZ_ADAPTERS (colon-separated dirs) and in --adapters DIR. An adapter module defines
+
+  ADAPTERS = [{"name": "my-tool-report",
+               "detect": lambda path, text: bool,           # cheap shape check
+               "rows":   lambda path, text: iterable[dict]}] # one dict per measurement
+
+Adapters are tried before the built-ins, in file-name order. Each FILE becomes one arm in the
+`source` column: LABEL=FILE sets it, otherwise the file stem, or the parent directory when the
+stem is generic (report, results, data, ...) or shared with another file. Writes CSV to stdout.
+"""
+import argparse
+import csv
+import glob
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+sys.dont_write_bytecode = True  # don't leave a __pycache__ in skill directories
+
+
+def _load_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+_TVIZ = None
+
+
+def tviz_module():
+    """Parsing and labeling live in tviz; reuse them so both tools agree."""
+    global _TVIZ
+    if _TVIZ is None:
+        _TVIZ = _load_module("tviz", os.path.join(os.path.dirname(os.path.realpath(__file__)), "tviz"))
+    return _TVIZ
+
+
+def adapter_dirs(extra):
+    dirs = sorted(glob.glob(os.path.expanduser("~/.claude/skills/*/termviz-adapters")))
+    dirs += [d for d in os.environ.get("TERMVIZ_ADAPTERS", "").split(":") if d]
+    dirs += extra or []
+    return list(dict.fromkeys(os.path.realpath(os.path.expanduser(d)) for d in dirs))
+
+
+def load_adapters(extra):
+    out = []
+    for d in adapter_dirs(extra):
+        for path in sorted(glob.glob(os.path.join(d, "*.py"))):
+            try:
+                mod = _load_module(f"termviz_adapter_{len(out)}_{os.path.basename(path)[:-3]}", path)
+                for ad in getattr(mod, "ADAPTERS", []):
+                    if {"name", "detect", "rows"} <= set(ad):
+                        out.append({**ad, "file": path})
+            except Exception as e:  # a broken adapter shouldn't block the built-ins
+                print(f"bench-rows: skipping adapter {path}: {e}", file=sys.stderr)
+    return out
+
+
+def _safe_detect(ad, path, text):
+    try:
+        return bool(ad["detect"](path, text))
+    except Exception:
+        return False
+
+
+def builtin_rows(tv, path, text, fmt):
+    tsv = fmt == "tsv" or path.endswith(".tsv")
+    if tsv or fmt == "csv" or (fmt == "auto" and path.endswith(".csv")):  # pass cells through untouched
+        return list(csv.DictReader(text.lstrip("\ufeff").splitlines(), delimiter="\t" if tsv else ","))
+    rows = tv.parse(text, "auto" if fmt == "datadog" else fmt).rows
+    if not rows:
+        raise SystemExit(f"bench-rows: don't recognize {path}; add an adapter (see --help) or flatten it with jq")
+    return rows
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("files", nargs="*", metavar="[LABEL=]FILE")
+    p.add_argument("--format", default="auto",
+                   help="auto (default), an adapter name, or a built-in: csv, tsv, jsonl, json, datadog")
+    p.add_argument("--adapters", action="append", metavar="DIR", help="extra adapter directory (repeatable)")
+    p.add_argument("--list", action="store_true", help="list adapters and where they come from, then exit")
+    a = p.parse_args()
+
+    adapters = load_adapters(a.adapters)
+    if a.list:
+        for ad in adapters:
+            print(f"{ad['name']:28} {ad['file']}")
+        print(f"{'(built-in)':28} csv tsv jsonl json datadog")
+        return
+    if not a.files:
+        p.error("give at least one FILE")
+    by_name = {ad["name"]: ad for ad in adapters}
+    builtins = {"auto", "csv", "tsv", "jsonl", "json", "datadog"}
+    if a.format not in by_name and a.format not in builtins:
+        p.error(f"unknown --format {a.format!r}; see --list")
+    tv = tviz_module()
+
+    rows, cols = [], ["source"]
+    for label, path in tv.labels_for(a.files):
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            text = f.read()
+        ad = by_name.get(a.format)
+        if a.format == "auto":
+            ad = next((x for x in adapters if _safe_detect(x, path, text)), None)
+        if ad:
+            it = ad["rows"](path, text)
+        else:
+            it = builtin_rows(tv, path, text, a.format)
+        for r in it:
+            r = {"source": label, **r}
+            for k in r:
+                if k not in cols:
+                    cols.append(k)
+            rows.append(r)
+
+    w = csv.DictWriter(sys.stdout, fieldnames=cols, extrasaction="ignore")
+    w.writeheader()
+    w.writerows(rows)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:
+        pass

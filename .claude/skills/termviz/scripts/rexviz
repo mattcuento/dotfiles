@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# rexviz: open a tviz chart in a Rex panel (split pane, floating layer, or tab).
+#
+# usage: rexviz [panel options] KIND [DATA|-] [tviz options]
+#
+# panel options (must come before KIND):
+#   --where right|left|below|above|float|tab   where the panel goes (default: right)
+#   --ratio PCT         split size for right/left/below/above (default: 45)
+#   --bounds X,Y,W,H    floating layer rectangle, window fractions (default: 0.50,0.06,0.48,0.62)
+#   --label TEXT        panel label (default: "chart")
+#   --replace           close any panel with the same label first (update a chart in place)
+#   --anchor BLOCK      block to split beside / whose window to float over (default: $REX_BLOCK)
+#   --focus / --no-focus  focus the new panel (default: no focus, except --where tab)
+#
+# DATA '-' reads stdin and saves it under ~/.cache/termviz so the panel can reload it.
+# tviz runs with --hold (redraws on resize, q closes the panel) unless --watch is given.
+# Prints JSON: {"block_id", "layer_id", "window_id", "label", "status"} where status is the
+# panel's first status line (or error) once it renders.
+set -euo pipefail
+
+here="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+tviz="$here/tviz"
+
+where=right ratio=45 bounds="0.50,0.06,0.48,0.62" label=chart replace=0 anchor="${REX_BLOCK:-}" focus=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --where) where="$2"; shift 2 ;;
+    --ratio) ratio="$2"; shift 2 ;;
+    --bounds) bounds="$2"; shift 2 ;;
+    --label) label="$2"; shift 2 ;;
+    --replace) replace=1; shift ;;
+    --anchor) anchor="$2"; shift 2 ;;
+    --focus) focus=true; shift ;;
+    --no-focus) focus=false; shift ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) break ;;
+  esac
+done
+[[ $# -ge 1 ]] || { echo "rexviz: missing chart KIND (see --help)" >&2; exit 2; }
+command -v rex >/dev/null || { echo "rexviz: rex CLI not found" >&2; exit 1; }
+[[ -n "$anchor" ]] || { echo "rexviz: no \$REX_BLOCK; pass --anchor BLOCK" >&2; exit 1; }
+[[ -n "$focus" ]] || { [[ "$where" == tab ]] && focus=true || focus=false; }
+
+# Rewrite tviz args: stdin '-' -> cached file; relative data paths stay valid via cwd.
+args=()
+has_watch=0
+for a in "$@"; do
+  if [[ "$a" == "-" ]]; then
+    mkdir -p "$HOME/.cache/termviz"
+    f="$HOME/.cache/termviz/data-$(date +%Y%m%d-%H%M%S)-$$.txt"
+    cat > "$f"
+    args+=("$f")
+  else
+    [[ "$a" == "--watch" ]] && has_watch=1
+    args+=("$a")
+  fi
+done
+[[ $has_watch -eq 1 ]] || args+=("--hold")
+cmd=("$tviz" "${args[@]}")
+
+if [[ $replace -eq 1 ]]; then
+  rex block ls --json | jq -r --arg l "$label" '.blocks[] | select(.label == $l) | .block_id' |
+    while read -r old; do [[ -n "$old" && "$old" != "$anchor" ]] && rex block close "$old" >/dev/null 2>&1 || true; done
+fi
+
+layer_id=null window_id=null
+case "$where" in
+  right|left|below|above)
+    res=$(rex split -b "$anchor" --split="$where" --ratio "$ratio" --label "$label" \
+            --focus="$focus" -c "$PWD" --json -- "${cmd[@]}")
+    block_id=$(jq -r '.block_ids[0]' <<<"$res")
+    ;;
+  float)
+    win=$(rex block inspect "$anchor" --json | jq -r '.block.window_id')
+    IFS=, read -r bx by bw bh <<<"$bounds"
+    cmd_json=$(printf '%s\0' "${cmd[@]}" | jq -Rs 'split("\u0000")[:-1]')
+    req=$(jq -n --arg win "$win" --arg label "$label" --arg cwd "$PWD" --argjson focus "$focus" \
+            --argjson b "[$bx,$by,$bw,$bh]" --argjson cmd "$cmd_json" '{
+              window_id: $win, bounds: $b, focus: $focus,
+              layout: {block: {flavor: "com.superlogical.terminal.shell", label: $label,
+                               options: {command: $cmd, cwd: $cwd}}}}')
+    res=$(rex api call -s "$anchor" session.new_layer "$req")
+    block_id=$(jq -r '.block_ids[0]' <<<"$res")
+    layer_id=$(jq '.layer_id' <<<"$res")
+    ;;
+  tab)
+    res=$(rex window new "$label" -c "$PWD" --focus="$focus" --json -- "${cmd[@]}")
+    block_id=$(jq -r '.block_ids[0]' <<<"$res")
+    window_id=$(jq '.window_id' <<<"$res")
+    ;;
+  *) echo "rexviz: --where must be right|left|below|above|float|tab" >&2; exit 2 ;;
+esac
+
+# Wait (up to ~25s, first run installs deps) for the status line or an error.
+status=""
+for _ in $(seq 1 50); do
+  sleep 0.5
+  screen=$(rex capture -b "$block_id" --trim 2>/dev/null || true)
+  status=$(grep -E ' tviz [a-z]+ · |tviz: error|Traceback|error:' <<<"$screen" | tail -n 1 || true)
+  [[ -n "$status" ]] && break
+done
+[[ -n "$status" ]] || status="(no status yet; check with: rex capture -b $block_id --trim)"
+
+jq -n --arg block "$block_id" --argjson layer "$layer_id" --argjson win "$window_id" \
+      --arg label "$label" --arg status "$status" \
+      '{block_id: $block, layer_id: $layer, window_id: $win, label: $label, status: ($status | gsub("^\\s+"; ""))}'

@@ -1,0 +1,1513 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["matplotlib>=3.8", "plotext>=5.2,<6"]
+# ///
+"""tviz: render a chart from CSV / TSV / JSON / JSONL / plain numbers in a terminal.
+
+Two renderers:
+  kitty  PNG chart drawn by matplotlib, shown with the kitty graphics protocol
+         (works in Rex, Ghostty, kitty, WezTerm). Sized to the pane.
+  text   Unicode chart drawn by plotext. Works everywhere, readable by `rex capture`.
+
+Examples:
+  tviz line metrics.csv -x ts -y p50,p99 --title "latency (ms)"
+  tviz bar  counts.json -x service -y errors --top 15
+  tviz hist latencies.txt --bins 40
+  tviz heatmap grid.csv -x hour -y day -z requests
+  seq 1 50 | tviz spark -
+  tviz line --cmd "./poll_metrics.sh" --watch 2 --last 300 --hold
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import io
+import json
+import math
+import os
+import select
+import shutil
+import signal
+import statistics
+import struct
+import subprocess
+import sys
+import time
+import re
+from datetime import datetime, timedelta
+
+KINDS = ["line", "area", "scatter", "bar", "barh", "hist", "pctl", "heatmap", "stats", "spark", "table"]
+TEXT_ONLY = ("spark", "table", "stats")
+GOOD, BAD = "#3FB950", "#F85149"
+
+# Categorical palette: distinguishable on dark and light backgrounds, colorblind-aware ordering.
+PALETTE = ["#4E9BE6", "#F28E2B", "#59A14F", "#E15759", "#B07AA1",
+           "#EDC948", "#76B7B2", "#FF9DA7", "#9C755F", "#BAB0AC"]
+THEMES = {
+    "dark": {"bg": "#16181D", "fg": "#D5D8DE", "muted": "#8A909C", "grid": "#2C313A"},
+    "light": {"bg": "#FFFFFF", "fg": "#24292F", "muted": "#6E7781", "grid": "#E5E7EB"},
+}
+
+
+# ----------------------------------------------------------------------------- data
+
+class Table:
+    def __init__(self, cols: list[str], rows: list[dict]):
+        self.cols = cols
+        self.rows = rows
+        self.hint_group = None  # default -g for shapes that imply series (Datadog, several files)
+        self.hint_ylabel = None  # e.g. the Datadog unit
+        self.hint_band = None  # e.g. "min,max" for Datadog binned output
+
+    def column(self, name: str) -> list:
+        if name not in self.cols:
+            raise SystemExit(f"tviz: no column {name!r}; columns are: {', '.join(self.cols)}")
+        return [r.get(name) for r in self.rows]
+
+
+def _num(v):
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return float(v)
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip().replace(",", "") if isinstance(v, str) else str(v)
+    if s == "" or s.lower() in ("nan", "null", "none", "-"):
+        return None
+    try:
+        return float(s.rstrip("%"))
+    except ValueError:
+        return None
+
+
+def _date(v):
+    if isinstance(v, datetime):
+        return v
+    if not isinstance(v, str):
+        return None
+    s = v.strip()
+    if len(s) < 8 or not (s[0].isdigit()):
+        return None
+    try:
+        d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d.astimezone().replace(tzinfo=None) if d.tzinfo else d
+
+
+def parse(text: str, fmt: str = "auto", sep: str | None = None) -> Table:
+    text = text.strip("﻿")
+    if "<JSON_DATA>" in text:  # a Datadog MCP tool result pasted whole
+        text = text.split("<JSON_DATA>", 1)[1].split("</JSON_DATA>", 1)[0]
+    stripped = text.lstrip()
+    if not stripped:
+        return Table([], [])
+    if fmt == "auto":
+        if stripped[0] in "[{":
+            try:
+                json.loads(stripped)
+                fmt = "json"
+            except json.JSONDecodeError:
+                fmt = "jsonl"
+        else:
+            first = stripped.splitlines()[0]
+            if sep is None and "\t" in first:
+                sep = "\t"
+            # headerless numbers: "1 2 3" / "1,2" / one per line
+            tokens = first.replace(",", " ").replace("\t", " ").split()
+            fmt = "numbers" if tokens and all(_num(t) is not None for t in tokens) else "csv"
+
+    if fmt == "json":
+        data = json.loads(stripped)
+        mcp = _datadog_mcp_rows(data)
+        if mcp is not None:
+            rows, unit, band = mcp
+            t = _from_records(rows)
+            t.hint_group = "series" if len({r["series"] for r in rows}) > 1 else None
+            t.hint_ylabel, t.hint_band = unit, band
+            return t
+        dd = _datadog_rows(data)
+        if dd is not None:
+            t = _from_records(dd)
+            t.hint_group = "series" if len({r["series"] for r in dd}) > 1 else None
+            return t
+        if isinstance(data, dict):
+            # {"col": [..], ...} or {"key": value, ...} or {"data"/"rows"/"results": [...]}
+            for k in ("data", "rows", "results", "items", "series"):
+                if isinstance(data.get(k), list):
+                    data = data[k]
+                    break
+            else:
+                if all(isinstance(v, list) for v in data.values()):
+                    n = max(len(v) for v in data.values())
+                    data = [{k: (v[i] if i < len(v) else None) for k, v in data.items()} for i in range(n)]
+                else:
+                    data = [{"key": k, "value": v} for k, v in data.items()]
+        if data and not isinstance(data[0], dict):
+            data = [{"value": v} for v in data]
+        return _from_records(data)
+    if fmt == "jsonl":
+        return _from_records([json.loads(l) for l in stripped.splitlines() if l.strip()])
+    if fmt == "numbers":
+        rows = []
+        for line in stripped.splitlines():
+            toks = line.replace(",", " ").replace("\t", " ").split()
+            if toks:
+                rows.append(toks)
+        width = max(len(r) for r in rows)
+        cols = ["value"] if width == 1 else [f"c{i+1}" for i in range(width)]
+        return Table(cols, [dict(zip(cols, r)) for r in rows])
+    if fmt in ("csv", "tsv"):
+        if fmt == "tsv":
+            sep = "\t"
+        if sep is None:
+            try:
+                sep = csv.Sniffer().sniff(stripped[:4096], delimiters=",;|\t").delimiter
+            except csv.Error:
+                sep = ","
+        reader = csv.DictReader(io.StringIO(stripped), delimiter=sep)
+        cols = [c.strip() for c in (reader.fieldnames or [])]
+        rows = [{c.strip() if c else c: v for c, v in r.items()} for r in reader]
+        t = Table(cols, rows)
+        if "source" in cols and len({r.get("source") for r in rows}) > 1:  # bench-rows output: one arm per source
+            t.hint_group = "source"
+        return t
+    raise SystemExit(f"tviz: unknown format {fmt}")
+
+
+def _dd_name(s: dict) -> str:
+    tags = s.get("tag_set") or s.get("group_tags")
+    if tags:
+        return ",".join(tags)
+    scope = s.get("scope")
+    if scope and scope != "*":
+        return scope
+    return s.get("display_name") or s.get("expression") or s.get("metric") or "value"
+
+
+def _datadog_mcp_rows(data):
+    """Datadog MCP get_datadog_metric output: a list of series, either raw
+    ({expression, scope, unit, start_time, interval_ms, values: "v1,v2,..."}) or binned
+    ({expression, scope, unit, binned: [{start_time, min, max, avg, count}]}).
+    Returns (rows of {ts, series, value[, min, max]}, unit or None, band or None)."""
+    if not (isinstance(data, list) and data and all(isinstance(x, dict) for x in data)):
+        return None
+    s0 = data[0]
+    raw = all(k in s0 for k in ("values", "start_time", "interval_ms"))
+    binned = isinstance(s0.get("binned"), list)
+    if not (raw or binned) or not ("expression" in s0 or "scope" in s0):
+        return None
+    exprs = {x.get("expression") for x in data}
+    scopes = [x.get("scope") or "*" for x in data]
+    keys = {sc.split(":", 1)[0] for sc in scopes if ":" in sc}
+    one_key = len(keys) == 1 and all(":" in sc for sc in scopes)
+
+    def name(x):
+        sc = x.get("scope") or "*"
+        sc = sc.split(":", 1)[1] if one_key and "," not in sc else sc
+        ex = (x.get("expression") or "value").replace("{*}", "")
+        if len(exprs) == 1 and len(set(scopes)) > 1:
+            return sc
+        if len(set(scopes)) <= 1:
+            return ex
+        return f"{ex} {sc}"
+
+    rows = []
+    for x in data:
+        n = name(x)
+        if raw:
+            vals = x["values"].split(",") if isinstance(x["values"], str) else x["values"]
+            t0 = datetime.fromisoformat(x["start_time"].replace("Z", "+00:00"))
+            step = float(x["interval_ms"]) / 1000
+            for i, v in enumerate(vals):
+                rows.append({"ts": (t0 + timedelta(seconds=i * step)).isoformat(), "series": n, "value": _num(v)})
+        else:
+            for b in x["binned"]:
+                rows.append({"ts": b.get("start_time"), "series": n, "value": b.get("avg"),
+                             "min": b.get("min"), "max": b.get("max")})
+    units = {x.get("unit") for x in data} - {None, ""}
+    return rows, (units.pop() if len(units) == 1 else None), ("min,max" if binned else None)
+
+
+def _datadog_rows(data):
+    """Datadog metric query responses -> rows of {ts, series, value}; None if not Datadog-shaped.
+    v1 /api/v1/query: {"series": [{"pointlist": [[ms, v], ...], "scope"|"tag_set"|"expression": ...}]}
+    v2 /api/v2/query/timeseries: {"data": {"attributes": {"series": [...], "times": [...], "values": [[...]]}}}"""
+    if isinstance(data, dict) and isinstance(data.get("series"), list) and data["series"] \
+            and isinstance(data["series"][0], dict) and "pointlist" in data["series"][0]:
+        rows = []
+        for s in data["series"]:
+            name = _dd_name(s)
+            for ts, v in s.get("pointlist") or []:
+                rows.append({"ts": _epoch_to_dt(ts).isoformat(), "series": name, "value": v})
+        return rows
+    attrs = data.get("data", {}).get("attributes") if isinstance(data, dict) and isinstance(data.get("data"), dict) else None
+    if isinstance(attrs, dict) and "times" in attrs and "values" in attrs:
+        series = attrs.get("series") or [{}] * len(attrs["values"])
+        rows = []
+        for meta, vals in zip(series, attrs["values"]):
+            name = _dd_name(meta) if meta else "value"
+            for ts, v in zip(attrs["times"], vals):
+                rows.append({"ts": _epoch_to_dt(ts).isoformat(), "series": name, "value": v})
+        return rows
+    return None
+
+
+EPOCH_NAMES = ("ts", "t", "time", "timestamp", "date", "datetime", "epoch")
+
+
+def _epoch_to_dt(v: float) -> datetime:
+    v = float(v)
+    for div in (1, 1e3, 1e6, 1e9):  # s, ms, us, ns
+        if v / div < 1e10:
+            return datetime.fromtimestamp(v / div)
+    return datetime.fromtimestamp(v / 1e9)
+
+
+def is_epoch_col(t: "Table", c: str) -> bool:
+    """Numeric time column (epoch s/ms/us/ns), recognized by name so that sizes like 1e9 docs aren't mistaken for time."""
+    lc = c.lower()
+    if not (lc in EPOCH_NAMES or lc.endswith(("_ts", "_time", "_at", "timestamp", "_epoch"))):
+        return False
+    vals = [_num(v) for v in t.column(c)[:50] if v not in (None, "")]
+    return bool(vals) and all(v is not None and 9e8 <= v / d < 1e10 for v in vals
+                              for d in [next(x for x in (1, 1e3, 1e6, 1e9) if v / x < 1e10)])
+
+
+def _from_records(recs: list[dict]) -> Table:
+    cols: list[str] = []
+    flat = []
+    for r in recs:
+        fr = _flatten(r)
+        flat.append(fr)
+        for k in fr:
+            if k not in cols:
+                cols.append(k)
+    return Table(cols, flat)
+
+
+def _flatten(d, prefix=""):
+    out = {}
+    for k, v in d.items():
+        key = f"{prefix}{k}"
+        if isinstance(v, dict):
+            out.update(_flatten(v, key + "."))
+        else:
+            out[key] = v
+    return out
+
+
+def is_numeric_col(t: Table, c: str) -> bool:
+    vals = [v for v in t.column(c) if v not in (None, "")]
+    return bool(vals) and sum(_num(v) is not None for v in vals) >= 0.9 * len(vals)
+
+
+def is_date_col(t: Table, c: str) -> bool:
+    vals = [v for v in t.column(c)[:50] if v not in (None, "")]
+    return bool(vals) and all(_date(v) is not None for v in vals)
+
+
+def group_cols(a) -> list[str]:
+    return [g.strip() for g in a.group.split(",")] if a.group else []
+
+
+def baseline_of(series: list, s, a):
+    """The series s is compared against: same group values except the arm (source),
+    which is the --baseline arm or the first file given; otherwise the first series."""
+    parts = getattr(s, "parts", None)
+    if parts and "source" in parts and a._sources:
+        base_src = a.baseline if a.baseline in a._sources else a._sources[0]
+        want = {**parts, "source": base_src}
+        for c in series:
+            if getattr(c, "parts", None) == want:
+                return c
+        return None
+    return series[0] if series else None
+
+
+def pick_columns(t: Table, a) -> tuple[str | None, list[str]]:
+    x = a.x
+    ys = [y.strip() for y in a.y.split(",")] if a.y else []
+    if not t.cols:
+        raise SystemExit("tviz: no data")
+    if x is None and a.kind not in ("hist", "spark", "pctl", "stats"):
+        free = [c for c in t.cols if c not in group_cols(a)]
+        c0 = free[0] if free else t.cols[0]
+        if len(free) > 1 and (not is_numeric_col(t, c0) or is_date_col(t, c0)
+                                or c0.lower() in ("x", "t", "ts", "time", "timestamp", "date", "step", "epoch", "i", "index")):
+            x = c0
+    if not ys:
+        ys = [c for c in t.cols if c != x and c not in group_cols(a) and c != a.z and is_numeric_col(t, c)]
+        if group_cols(a) and a.y is None and ys:
+            ys = ys[:1]
+    if not ys and a.kind != "table":
+        raise SystemExit(f"tviz: no numeric columns to plot; columns are: {', '.join(t.cols)}")
+    return x, ys
+
+
+class Series:
+    def __init__(self, name, xs, ys):
+        self.name, self.xs, self.ys = name, xs, ys
+        self.err = None  # per-point (below, above) offsets when --err
+        self.lo = self.hi = None  # shaded band (--band, Datadog binned min/max)
+
+
+def build_series(t: Table, a) -> tuple[list[Series], str]:
+    """Returns series and x kind: 'num' | 'date' | 'cat' | 'index'."""
+    x, ys = pick_columns(t, a)
+    if x is None:
+        xkind = "index"
+        raw_x = list(range(len(t.rows)))
+    elif is_date_col(t, x):
+        xkind, raw_x = "date", [_date(v) for v in t.column(x)]
+    elif is_epoch_col(t, x):
+        xkind, raw_x = "date", [None if _num(v) is None else _epoch_to_dt(_num(v)) for v in t.column(x)]
+    elif is_numeric_col(t, x):
+        xkind, raw_x = "num", [_num(v) for v in t.column(x)]
+    else:
+        xkind, raw_x = "cat", ["" if v is None else str(v) for v in t.column(x)]
+
+    out: list[Series] = []
+    gcols = group_cols(a)
+    band_cols = [c.strip() for c in a.band.split(",")] if a.band and "," in a.band else None
+    blo = [_num(v) for v in t.column(band_cols[0])] if band_cols else None
+    bhi = [_num(v) for v in t.column(band_cols[1])] if band_cols else None
+
+    def mk(name, idx, yv):
+        s = Series(name, [raw_x[i] for i in idx], [yv[i] for i in idx])
+        if band_cols:
+            s.lo, s.hi = [blo[i] for i in idx], [bhi[i] for i in idx]
+        return s
+
+    if gcols:
+        groups: dict[tuple, list[int]] = {}
+        cols = [t.column(g) for g in gcols]
+        for i in range(len(t.rows)):
+            groups.setdefault(tuple(str(c[i]) for c in cols), []).append(i)
+        yv = [_num(v) for v in t.column(ys[0])]
+        for key, idx in groups.items():
+            s = mk("/".join(key), idx, yv)
+            s.parts = dict(zip(gcols, key))
+            out.append(s)
+    else:
+        idx = list(range(len(t.rows)))
+        for ycol in ys:
+            out.append(mk(ycol, idx, [_num(v) for v in t.column(ycol)]))
+
+    for s in out:
+        n = len(s.xs)
+        pts = [(s.xs[i], s.ys[i], s.lo[i] if s.lo else None, s.hi[i] if s.hi else None)
+               for i in range(n) if s.ys[i] is not None and s.xs[i] is not None]
+        if xkind in ("num", "date") and a.kind in ("line", "area", "scatter"):
+            pts.sort(key=lambda p: p[0])
+        if a.last:
+            pts = pts[-a.last:]
+        s.xs, s.ys = [p[0] for p in pts], [p[1] for p in pts]
+        if s.lo is not None:
+            s.lo = [math.nan if p[2] is None else p[2] for p in pts]
+            s.hi = [math.nan if p[3] is None else p[3] for p in pts]
+
+    if xkind in ("num", "date") and a.kind in ("line", "area", "scatter"):
+        xkind = timeseries_transforms(out, a, xkind)
+
+    a._total_series = len(out)
+    if a.kind in ("bar", "barh") or (a.kind in ("line", "area") and (a.err or a.agg) and not a.resample):
+        out = _collapse(out, a, xkind)
+    if a.max_series and len(out) > a.max_series:
+        out.sort(key=lambda s: -sum(abs(v) for v in s.ys if v == v))
+        out = out[: a.max_series]
+    if a.baseline and a.baseline in a._sources:
+        out.sort(key=lambda s: getattr(s, "parts", {}).get("source") != a.baseline)
+    elif a.baseline:
+        names = [s.name for s in out]
+        if a.baseline not in names:
+            raise SystemExit(f"tviz: no series {a.baseline!r} for --baseline; series are: {', '.join(names)}")
+        out.sort(key=lambda s: s.name != a.baseline)
+    return out, xkind
+
+
+def _secs(x) -> float:
+    return x.timestamp() if isinstance(x, datetime) else float(x)
+
+
+def timeseries_transforms(series: list, a, xkind: str) -> str:
+    """--relative, --rate, --resample (+ quantile --band), --rolling, then gap breaks. Returns the new x kind."""
+    if a.relative:
+        for s in series:
+            if s.xs:
+                x0 = _secs(s.xs[0])
+                s.xs = [_secs(x) - x0 for x in s.xs]
+        xkind = "num"
+        if not a.xlabel:
+            a.xlabel = "seconds since start"
+    if a.rate:
+        for s in series:
+            xs, ys = [], []
+            for i in range(1, len(s.xs)):
+                dt = _secs(s.xs[i]) - _secs(s.xs[i - 1])
+                dv = s.ys[i] - s.ys[i - 1]
+                if dt > 0 and dv >= 0:  # negative = counter reset
+                    xs.append(s.xs[i])
+                    ys.append(dv / dt)
+            s.xs, s.ys, s.lo, s.hi = xs, ys, None, None
+    if a.resample:
+        step = parse_dur(a.resample)
+        agg_name = a.agg or "mean"
+        agg = (lambda v: len(v) / step) if agg_name == "rate" else AGGS[agg_name]
+        qband = None
+        if a.band and "," not in a.band:
+            m = re.fullmatch(r"(p\d+|min)-(p\d+|max)", a.band)
+            if not m:
+                raise SystemExit("tviz: --band with --resample takes a range like p5-p95, p50-p99 or min-max")
+            def qf(tok):  # p5 -> .05, p50 -> .5, p99 -> .99, p999 -> .999
+                if tok in ("min", "max"):
+                    return 0.0 if tok == "min" else 1.0
+                d = tok[1:]
+                return int(d) / (100 if len(d) <= 2 else 10 ** len(d))
+            qband = (qf(m.group(1)), qf(m.group(2)))
+        for s in series:
+            buckets: dict[float, list[float]] = {}
+            for x, y in zip(s.xs, s.ys):
+                buckets.setdefault(math.floor(_secs(x) / step) * step, []).append(y)
+            keys = sorted(buckets)
+            s.xs = [datetime.fromtimestamp(k) if xkind == "date" else k for k in keys]
+            s.ys = [agg(buckets[k]) for k in keys]
+            if qband:
+                srt = [sorted(buckets[k]) for k in keys]
+                s.lo, s.hi = [quantile(v, qband[0]) for v in srt], [quantile(v, qband[1]) for v in srt]
+            else:
+                s.lo = s.hi = None
+        a._agg_name = agg_name
+    if a.rolling and a.rolling > 1:
+        w = a.rolling
+        for s in series:
+            out = []
+            for i in range(len(s.ys)):
+                win = [v for v in s.ys[max(0, i - w + 1): i + 1] if v == v]
+                out.append(statistics.fmean(win) if win else math.nan)
+            s.ys = out
+    if a.kind in ("line", "area") and not a.no_gaps:
+        for s in series:
+            if len(s.xs) < 4:
+                continue
+            secs = [_secs(x) for x in s.xs]
+            diffs = sorted(b - a_ for a_, b in zip(secs, secs[1:]) if b > a_)
+            if not diffs:
+                continue
+            limit = 3 * diffs[len(diffs) // 2]
+            xs, ys, lo, hi = [], [], [], []
+            for i in range(len(s.xs)):
+                if i and secs[i] - secs[i - 1] > limit:  # missing data: break the line instead of bridging it
+                    mid = (secs[i] + secs[i - 1]) / 2
+                    xs.append(datetime.fromtimestamp(mid) if xkind == "date" else mid)
+                    ys.append(math.nan)
+                    lo.append(math.nan)
+                    hi.append(math.nan)
+                xs.append(s.xs[i])
+                ys.append(s.ys[i])
+                lo.append(s.lo[i] if s.lo else math.nan)
+                hi.append(s.hi[i] if s.hi else math.nan)
+            s.xs, s.ys = xs, ys
+            if s.lo is not None:
+                s.lo, s.hi = lo, hi
+    return xkind
+
+
+def quantile(sv: list[float], q: float) -> float:
+    """Linear-interpolated quantile of an already sorted list."""
+    if not sv:
+        return math.nan
+    pos = (len(sv) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(sv) - 1)
+    return sv[lo] + (sv[hi] - sv[lo]) * (pos - lo)
+
+
+AGGS = {"sum": sum, "mean": statistics.fmean, "median": statistics.median, "max": max, "min": min,
+        "count": len, "last": lambda v: v[-1],
+        **{f"p{n}": (lambda q: lambda v: quantile(sorted(v), q))(q)
+           for n, q in (("50", .5), ("90", .9), ("95", .95), ("99", .99), ("999", .999))}}
+T95 = {1: 12.71, 2: 4.30, 3: 3.18, 4: 2.78, 5: 2.57, 6: 2.45, 7: 2.36, 8: 2.31, 9: 2.26, 10: 2.23,
+       15: 2.13, 20: 2.09, 30: 2.04}
+
+
+def _t95(df: int) -> float:
+    for k in sorted(T95):
+        if df <= k:
+            return T95[k]
+    return 1.96
+
+
+def _err(v: list[float], center: float, mode: str) -> tuple[float, float]:
+    if len(v) < 2:
+        return (0.0, 0.0)
+    if mode == "minmax":
+        return (center - min(v), max(v) - center)
+    sd = statistics.stdev(v)
+    h = sd if mode == "std" else _t95(len(v) - 1) * sd / math.sqrt(len(v))
+    return (h, h)
+
+
+def _collapse(series: list[Series], a, xkind) -> list[Series]:
+    """Combine repeated x values per series (repeated runs, repeated categories).
+    Missing cells stay NaN so they show as gaps, never as zero."""
+    agg_name = a.agg or ("mean" if (a.err or a.kind in ("line", "area")) else "sum")
+    if agg_name == "rate":
+        raise SystemExit("tviz: --agg rate needs --resample (events per second per bucket)")
+    agg = AGGS[agg_name]
+    order: dict = {}
+    for s in series:
+        s.raw = {}
+        for xv, yv in zip(s.xs, s.ys):
+            s.raw.setdefault(xv, []).append(yv)
+            order.setdefault(xv, None)
+    keys = list(order)
+    if xkind in ("num", "date"):
+        keys.sort()
+    first = series[0] if series else None
+    if first is not None and (a.sort or a.top):
+        keys.sort(key=lambda k: -agg(first.raw[k]) if k in first.raw else math.inf)
+    if a.top:
+        keys = keys[: a.top]
+    a._combined = max((len(v) for s in series for v in s.raw.values()), default=1)
+    for s in series:
+        s.xs = keys
+        s.ys = [agg(s.raw[k]) if k in s.raw else math.nan for k in keys]
+        if a.err:
+            s.err = [_err(s.raw[k], y, a.err) if k in s.raw else (0.0, 0.0) for k, y in zip(keys, s.ys)]
+        s.runs = max((len(v) for v in s.raw.values()), default=0)
+    a._agg_name = agg_name
+    return series
+
+
+def delta_pct(v: float, base: float) -> float:
+    if v != v or base != base or base == 0:
+        return math.nan
+    return (v - base) / abs(base) * 100
+
+
+def delta_color(pct: float, higher_better: bool) -> str | None:
+    if pct != pct or abs(pct) < 1:
+        return None
+    return GOOD if (pct > 0) == higher_better else BAD
+
+
+def parse_vlines(a, xkind, series):
+    out = []
+    for spec in a.vline or []:
+        val, _, label = spec.partition("=")
+        if xkind == "date":
+            x = _date(val)
+        elif xkind == "cat":
+            labels = [str(v) for v in series[0].xs] if series else []
+            x = labels.index(val) if val in labels else None
+        else:
+            x = _num(val)
+        if x is None:
+            raise SystemExit(f"tviz: --vline {val!r} doesn't fit the x axis ({xkind})")
+        out.append((x, label))
+    return out
+
+
+# ----------------------------------------------------------------------------- terminal
+
+def term_size():
+    """rows, cols, pixel width, pixel height of the controlling terminal."""
+    for fd in (sys.stdout.fileno(), sys.stdin.fileno()):
+        try:
+            import fcntl
+            import termios
+            buf = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8)
+            rows, cols, xp, yp = struct.unpack("HHHH", buf)
+            if rows and cols:
+                return rows, cols, xp, yp
+        except Exception:
+            pass
+    sz = shutil.get_terminal_size((100, 30))
+    return sz.lines, sz.columns, 0, 0
+
+
+class Tty:
+    """Raw-ish keyboard + terminal queries on /dev/tty, restored on exit."""
+
+    def __init__(self):
+        self.fd = None
+        self.old = None
+        # Only touch the tty when we own the screen; never fiddle with a parent TUI's terminal.
+        if sys.stdout.isatty():
+            try:
+                self.fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+            except OSError:
+                self.fd = None
+
+    def __enter__(self):
+        if self.fd is not None:
+            import termios
+            import tty
+            self.old = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None and self.old is not None:
+            import termios
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+
+    def query(self, seq: str, terminator: bytes, timeout=0.25) -> bytes:
+        if self.fd is None:
+            return b""
+        os.write(self.fd, seq.encode())
+        buf, end = b"", time.time() + timeout
+        while time.time() < end:
+            r, _, _ = select.select([self.fd], [], [], 0.02)
+            if r:
+                buf += os.read(self.fd, 4096)
+                if terminator in buf:
+                    break
+        return buf
+
+    def key(self, timeout: float | None) -> str | None:
+        if self.fd is None:
+            if timeout is None:
+                signal.pause()
+            else:
+                time.sleep(timeout)
+            return None
+        try:
+            r, _, _ = select.select([self.fd], [], [], timeout)
+        except InterruptedError:
+            return None
+        if r:
+            return os.read(self.fd, 32).decode(errors="ignore")
+        return None
+
+
+def detect_kitty(tty: Tty) -> bool:
+    if os.environ.get("TVIZ_RENDER") in ("kitty", "text"):
+        return os.environ["TVIZ_RENDER"] == "kitty"
+    if not sys.stdout.isatty():
+        return False
+    # Query support directly; fall back to known terminals.
+    resp = tty.query("\x1b_Gi=7351,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c", b"c", 0.4)
+    if b"i=7351;OK" in resp:
+        return True
+    if resp:
+        return False
+    tp = os.environ.get("TERM_PROGRAM", "").lower()
+    return tp in ("rex", "ghostty", "wezterm") or "kitty" in os.environ.get("TERM", "")
+
+
+def detect_theme(tty: Tty) -> str:
+    resp = tty.query("\x1b]11;?\x1b\\", b"\\", 0.25) if sys.stdout.isatty() else b""
+    try:
+        s = resp.decode(errors="ignore")
+        rgb = s.split("rgb:")[1].split("\x1b")[0].split("\x07")[0]
+        r, g, b = (int(p[:2], 16) for p in rgb.split("/"))
+        return "light" if (0.299 * r + 0.587 * g + 0.114 * b) > 140 else "dark"
+    except Exception:
+        return "dark"
+
+
+def log_draw(**info):
+    """Append one JSON line per pixel draw to ~/.cache/termviz/draw.log (sizing diagnostics)."""
+    try:
+        d = os.path.expanduser("~/.cache/termviz")
+        os.makedirs(d, exist_ok=True)
+        info = {"t": datetime.now().isoformat(timespec="milliseconds"), "block": os.environ.get("REX_BLOCK"), **info}
+        path = os.path.join(d, "draw.log")
+        if os.path.exists(path) and os.path.getsize(path) > 256_000:  # keep it small under --watch
+            os.replace(path, path + ".1")
+        with open(path, "a") as f:
+            f.write(json.dumps(info) + "\n")
+    except OSError:
+        pass
+
+
+def kitty_show(png: bytes, cols: int, rows: int, fullscreen: bool):
+    # Flush the text layer first: a pending clear-screen written via sys.stdout would
+    # otherwise reach the terminal after the image and erase it.
+    sys.stdout.flush()
+    out = sys.stdout.buffer
+    if fullscreen:
+        out.write(b"\x1b_Ga=d,d=A,q=2\x1b\\")  # drop our earlier images
+        out.write(b"\x1b[H")
+    data = base64.standard_b64encode(png)
+    chunks = [data[i:i + 4096] for i in range(0, len(data), 4096)] or [b""]
+    for i, ch in enumerate(chunks):
+        more = 1 if i < len(chunks) - 1 else 0
+        if i == 0:
+            hdr = f"a=T,f=100,q=2,C=1,c={cols},r={rows},m={more}".encode()
+        else:
+            hdr = f"m={more}".encode()
+        out.write(b"\x1b_G" + hdr + b";" + ch + b"\x1b\\")
+    out.flush()
+
+
+# ----------------------------------------------------------------------------- matplotlib renderer
+
+def render_png(series, xkind, a, wpx, hpx, cell_h, theme, scale: float = 1.0, transparent: bool = False) -> bytes:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import EngFormatter, MaxNLocator
+
+    th = THEMES[theme]
+    dpi = max(60, min(300, int(cell_h * 7.5))) if cell_h else 110
+    fig = plt.figure(figsize=(max(wpx, 200) / dpi, max(hpx, 120) / dpi), dpi=dpi * scale)
+    fig.patch.set_facecolor(th["bg"])
+    ax = fig.add_subplot(111)
+    ax.set_facecolor(th["bg"])
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(th["grid"])
+    ax.tick_params(colors=th["muted"], labelsize=8, length=0, pad=4)
+    ax.grid(True, axis={"barh": "x", "pctl": "both"}.get(a.kind, "y"), color=th["grid"], linewidth=0.6)
+    ax.set_axisbelow(True)
+    if a.title:
+        ax.set_title(a.title, color=th["fg"], fontsize=10, loc="left", pad=10, fontweight="bold")
+    if a.xlabel:
+        ax.set_xlabel(a.xlabel, color=th["muted"], fontsize=8)
+    if a.ylabel:
+        ax.set_ylabel(a.ylabel, color=th["muted"], fontsize=8)
+
+    k = a.kind
+    if k == "heatmap":
+        _heatmap_mpl(ax, fig, a, th)
+    elif k == "hist":
+        for i, s in enumerate(series):
+            ax.hist(s.ys, bins=a.bins, color=PALETTE[i % len(PALETTE)], alpha=0.85 if len(series) == 1 else 0.55,
+                    label=s.name, edgecolor=th["bg"], linewidth=0.4)
+    elif k == "pctl":
+        maxx = 0.0
+        for i, s in enumerate(series):
+            sv = sorted(s.ys)
+            top = math.log10(max(len(sv), 2))
+            maxx = max(maxx, top)
+            xs = [top * j / 400 for j in range(401)]
+            ax.plot(xs, [quantile(sv, 1 - 10 ** -x) for x in xs], color=PALETTE[i % len(PALETTE)],
+                    linewidth=1.6, label=s.name)
+        ticks = [q for q in (0, 0.5, 0.9, 0.99, 0.999, 0.9999, 0.99999) if -math.log10(1 - q) <= maxx + 1e-9]
+        ax.set_xticks([-math.log10(1 - q) for q in ticks], [f"p{q * 100:g}" for q in ticks])
+    elif k in ("bar", "barh"):
+        n = len(series)
+        labels = [str(x) for x in series[0].xs]
+        pos = list(range(len(labels)))
+        width = 0.8 / n
+        for i, s in enumerate(series):
+            off = [p - 0.4 + width * (i + 0.5) for p in pos]
+            errkw = {}
+            if s.err:
+                errkw = {("yerr" if k == "bar" else "xerr"): [[e[0] for e in s.err], [e[1] for e in s.err]],
+                         "capsize": 2, "error_kw": {"ecolor": th["fg"], "elinewidth": 0.8, "alpha": 0.7}}
+            if k == "bar":
+                ax.bar(off, s.ys, width=width * 0.92, color=PALETTE[i % len(PALETTE)], label=s.name, **errkw)
+            else:
+                ax.barh(off, s.ys, height=width * 0.92, color=PALETTE[i % len(PALETTE)], label=s.name, **errkw)
+            for p, v in zip(off, s.ys):
+                if v != v:  # explicit gap: unsupported / missing cell
+                    xy = (p, 0) if k == "bar" else (0, p)
+                    ax.annotate("n/a", xy, ha="center" if k == "bar" else "left", va="bottom" if k == "bar" else "center",
+                                fontsize=7, color=th["muted"], xytext=(0, 2) if k == "bar" else (2, 0), textcoords="offset points")
+                elif a.delta and baseline_of(series, s, a) not in (None, s):
+                    pct = delta_pct(v, baseline_of(series, s, a).ys[off.index(p)])
+                    if pct == pct:
+                        top = v + (s.err[off.index(p)][1] if s.err else 0)
+                        xy, xt = ((p, top), (0, 2)) if k == "bar" else ((top, p), (3, 0))
+                        ax.annotate(f"{pct:+.1f}%", xy, ha="center" if k == "bar" else "left",
+                                    va="bottom" if k == "bar" else "center", fontsize=7, fontweight="bold",
+                                    color=delta_color(pct, a.higher_better) or th["muted"], xytext=xt, textcoords="offset points")
+        (ax.set_xlim if k == "bar" else ax.set_ylim)(-0.5, len(labels) - 0.5)  # keep n/a slots in view
+        if k == "bar":
+            ax.set_xticks(pos, labels, rotation=30 if max(map(len, labels), default=0) > 6 else 0, ha="right" if max(map(len, labels), default=0) > 6 else "center")
+        else:
+            ax.set_yticks(pos, labels)
+            ax.invert_yaxis()
+            ax.grid(False, axis="y")
+        if len(labels) <= 25 and n == 1:
+            fmt = EngFormatter(sep="")
+            for p, v in zip(pos, series[0].ys):
+                if v != v:
+                    continue
+                txt = fmt(v)
+                if k == "bar":
+                    ax.annotate(txt, (p, v), ha="center", va="bottom", fontsize=7, color=th["muted"], xytext=(0, 2), textcoords="offset points")
+                else:
+                    ax.annotate(txt, (v, p), ha="left", va="center", fontsize=7, color=th["muted"], xytext=(3, 0), textcoords="offset points")
+    else:
+        catx = xkind == "cat"
+        for i, s in enumerate(series):
+            c = PALETTE[i % len(PALETTE)]
+            xs = list(range(len(s.xs))) if catx else s.xs
+            if k == "scatter":
+                ax.scatter(xs, s.ys, s=10, color=c, alpha=0.8, label=s.name, linewidths=0)
+            else:
+                if s.lo is not None:
+                    ax.fill_between(xs, s.lo, s.hi, color=c, alpha=0.16, linewidth=0)
+                ax.plot(xs, s.ys, color=c, linewidth=1.6 if len(series) < 5 else 1.2, label=s.name,
+                        marker="o" if len(xs) <= 30 else None, markersize=3)
+                if s.err:
+                    lo = [y - e[0] for y, e in zip(s.ys, s.err)]
+                    hi = [y + e[1] for y, e in zip(s.ys, s.err)]
+                    if len(xs) <= 30:
+                        ax.errorbar(xs, s.ys, yerr=[[e[0] for e in s.err], [e[1] for e in s.err]], fmt="none",
+                                    ecolor=c, elinewidth=1, capsize=3, alpha=0.9)
+                    else:
+                        ax.fill_between(xs, lo, hi, color=c, alpha=0.15, linewidth=0)
+                if k == "area":
+                    ax.fill_between(xs, s.ys, alpha=0.18, color=c, linewidth=0)
+        if catx and series:
+            labels = [str(x) for x in series[0].xs]
+            step = max(1, len(labels) // 12)
+            ax.set_xticks(list(range(0, len(labels), step)), labels[::step], rotation=30, ha="right")
+        if xkind == "date":
+            import matplotlib.dates as mdates
+            loc = mdates.AutoDateLocator()
+            ax.xaxis.set_major_locator(loc)
+            ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(loc))
+        if a.logx:
+            ax.set_xscale("log")
+            if xkind == "num" and len(series[0].xs) <= 12:
+                ax.set_xticks(series[0].xs, [EngFormatter(sep="")(v) for v in series[0].xs])
+                ax.minorticks_off()
+        elif xkind in ("num", "index"):
+            ax.xaxis.set_major_locator(MaxNLocator(8))
+        for x, label in parse_vlines(a, xkind, series):
+            ax.axvline(x, color=th["muted"], linestyle=":", linewidth=1)
+            if label:
+                ax.annotate(label, (x, 1), xycoords=("data", "axes fraction"), xytext=(3, -3),
+                            textcoords="offset points", ha="left", va="top", fontsize=7, color=th["fg"])
+
+    if k != "heatmap":
+        if a.logy:
+            (ax.set_xscale if k == "barh" else ax.set_yscale)("log")
+        else:
+            (ax.xaxis if k == "barh" else ax.yaxis).set_major_formatter(EngFormatter(sep=""))
+        if a.ymin is not None or a.ymax is not None:
+            (ax.set_xlim if k == "barh" else ax.set_ylim)(a.ymin, a.ymax)
+        if len(series) > 1:
+            leg = ax.legend(frameon=False, fontsize=8, labelcolor=th["fg"], loc="best",
+                            ncol=1 if len(series) < 6 else 2)
+            for h in leg.legend_handles:
+                h.set_alpha(1)
+        if a.hline is not None:
+            ax.axhline(a.hline, color=th["muted"], linestyle="--", linewidth=1)
+    if a.note:
+        fig.text(0.01, 0.01, a.note, fontsize=7, color=th["muted"], ha="left", va="bottom")
+        fig.tight_layout(pad=0.8, rect=(0, 0.04, 1, 1))
+    else:
+        fig.tight_layout(pad=0.8)
+    buf = io.BytesIO()
+    if transparent:  # blend with the pane's own (possibly translucent) background
+        fig.patch.set_alpha(0)
+        ax.set_facecolor("none")
+        fig.savefig(buf, format="png", transparent=True)
+    else:
+        fig.savefig(buf, format="png", facecolor=th["bg"])
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def heatmap_grid(a):
+    t = a._table
+    if a.z:
+        xs, ys, zs = t.column(a.x), t.column(a.y), [_num(v) for v in t.column(a.z)]
+        xl = list(dict.fromkeys(str(v) for v in xs))
+        yl = list(dict.fromkeys(str(v) for v in ys))
+        grid = [[math.nan] * len(xl) for _ in yl]
+        for xv, yv, zv in zip(xs, ys, zs):
+            if zv is not None:
+                grid[yl.index(str(yv))][xl.index(str(xv))] = zv
+        return xl, yl, grid
+    # matrix: first non-numeric column = row labels, numeric columns = cells
+    label = next((c for c in t.cols if not is_numeric_col(t, c)), None)
+    cols = [c for c in t.cols if c != label and is_numeric_col(t, c)]
+    yl = [str(v) for v in t.column(label)] if label else [str(i) for i in range(len(t.rows))]
+    grid = [[(_num(r.get(c)) if _num(r.get(c)) is not None else math.nan) for c in cols] for r in t.rows]
+    return cols, yl, grid
+
+
+def _heatmap_mpl(ax, fig, a, th):
+    xl, yl, grid = heatmap_grid(a)
+    im = ax.imshow(grid, aspect="auto", cmap=a.cmap, interpolation="nearest")
+    ax.grid(False)
+    ax.set_xticks(range(len(xl)), xl, rotation=45 if len(xl) > 8 else 0, ha="right" if len(xl) > 8 else "center")
+    ax.set_yticks(range(len(yl)), yl)
+    if len(xl) * len(yl) <= 150:
+        finite = [v for row in grid for v in row if not math.isnan(v)]
+        lo, hi = (min(finite), max(finite)) if finite else (0, 1)
+        for i, row in enumerate(grid):
+            for j, v in enumerate(row):
+                if not math.isnan(v):
+                    dark_cell = (v - lo) / ((hi - lo) or 1) < 0.6
+                    ax.text(j, i, f"{v:.3g}", ha="center", va="center", fontsize=7,
+                            color="white" if dark_cell else "black")
+    cb = fig.colorbar(im, ax=ax, fraction=0.04, pad=0.02)
+    cb.outline.set_visible(False)
+    cb.ax.tick_params(colors=th["muted"], labelsize=7, length=0)
+
+
+# ----------------------------------------------------------------------------- text renderers
+
+SPARK = "▁▂▃▄▅▆▇█"
+
+
+def sparkline(vals: list[float], width: int | None = None) -> str:
+    vals = [v for v in vals if v is not None]
+    if not vals:
+        return ""
+    if width and len(vals) > width:  # bucket-average down to width
+        step = len(vals) / width
+        vals = [sum(vals[int(i * step):int((i + 1) * step)] or [vals[int(i * step)]]) /
+                max(1, len(vals[int(i * step):int((i + 1) * step)])) for i in range(width)]
+    lo, hi = min(vals), max(vals)
+    rng = (hi - lo) or 1
+    return "".join(SPARK[min(7, int((v - lo) / rng * 7.999))] for v in vals)
+
+
+def eng(v: float) -> str:
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return "-"
+    av = abs(v)
+    for unit, div in (("T", 1e12), ("G", 1e9), ("M", 1e6), ("k", 1e3)):
+        if av >= div:
+            return f"{v / div:.3g}{unit}"
+    return f"{v:.4g}"
+
+
+def render_spark(series, cols) -> str:
+    namew = min(24, max(len(s.name) for s in series))
+    w = max(10, cols - namew - 34)
+    lines = []
+    for i, s in enumerate(series):
+        c = PALETTE[i % len(PALETTE)]
+        r, g, b = (int(c[j:j + 2], 16) for j in (1, 3, 5))
+        lo, hi = (min(s.ys), max(s.ys)) if s.ys else (math.nan, math.nan)
+        last = s.ys[-1] if s.ys else math.nan
+        lines.append(f"{s.name[:namew]:<{namew}}  \x1b[38;2;{r};{g};{b}m{sparkline(s.ys, w)}\x1b[0m"
+                     f"  min {eng(lo):>6} max {eng(hi):>6} last {eng(last):>6}")
+    return "\n".join(lines)
+
+
+def render_table(t: Table, a, cols) -> str:
+    rows = t.rows[-a.last:] if a.last else t.rows
+    names = t.cols
+    numeric = {c: is_numeric_col(t, c) for c in names}
+    cells = [[("" if r.get(c) is None else (eng(_num(r[c])) if numeric[c] and _num(r[c]) is not None else str(r[c]))) for c in names] for r in rows]
+    widths = [min(40, max([len(n)] + [len(row[i]) for row in cells])) for i, n in enumerate(names)]
+    def fmt(vals, bold=False):
+        parts = [(v[:w].rjust(w) if numeric[n] else v[:w].ljust(w)) for v, w, n in zip(vals, widths, names)]
+        line = "  ".join(parts)
+        return f"\x1b[1m{line}\x1b[0m" if bold else line
+    out = [fmt(names, True), "  ".join("─" * w for w in widths)]
+    out += [fmt(r) for r in cells]
+    return "\n".join(l[: cols + 20] for l in out)
+
+
+def render_stats(series, a, cols) -> str:
+    qs = [("p50", 0.5), ("p90", 0.9), ("p99", 0.99), ("p99.9", 0.999)]
+    head = ["series", "n", "mean", "std", "min"] + [q for q, _ in qs] + ["max"]
+    deltas = len(series) > 1
+    if deltas:
+        head += ["Δmean", "Δp50", "Δp99"]
+    def summarize(s):
+        sv = sorted(v for v in s.ys if v == v)
+        if not sv:
+            return None
+        return {"n": len(sv), "mean": statistics.fmean(sv), "std": statistics.stdev(sv) if len(sv) > 1 else 0.0,
+                "min": sv[0], "max": sv[-1], **{q: quantile(sv, f) for q, f in qs}}
+    stats = {id(s): summarize(s) for s in series}
+    if any(getattr(s, "parts", None) and "source" in s.parts for s in series):
+        # keep each workload's arms together: (other group values..., arm order)
+        order = {src: i for i, src in enumerate(a._sources)}
+        series = sorted(series, key=lambda s: ([v for k, v in s.parts.items() if k != "source"],
+                                               order.get(s.parts.get("source"), 99)))
+    rows = []
+    for s in series:
+        st = stats[id(s)]
+        if st is None:
+            continue
+        b = baseline_of(series, s, a)
+        base = stats.get(id(b)) if b is not None else None
+        row = [s.name, str(st["n"])] + [eng(st[c]) for c in head[2:10]]
+        if deltas:
+            for c in ("mean", "p50", "p99"):
+                pct = delta_pct(st[c], base[c]) if base else math.nan
+                if b is s or pct != pct:
+                    row.append("-")
+                else:
+                    col = delta_color(pct, a.higher_better)
+                    txt = f"{pct:+.1f}%"
+                    row.append(f"\x1b[38;2;{';'.join(map(str, _rgb(col)))}m{txt}\x1b[0m" if col else txt)
+        rows.append(row)
+    import re
+    vis = lambda c: len(re.sub(r"\x1b\[[0-9;]*m", "", c))
+    widths = [max(vis(r[i]) for r in [head] + rows) for i in range(len(head))]
+    pad = lambda c, w, i: (c + " " * (w - vis(c))) if i == 0 else (" " * (w - vis(c)) + c)
+    out = ["\x1b[1m" + "  ".join(pad(h, w, i) for i, (h, w) in enumerate(zip(head, widths))) + "\x1b[0m",
+           "  ".join("─" * w for w in widths)]
+    out += ["  ".join(pad(c, w, i) for i, (c, w) in enumerate(zip(r, widths))) for r in rows]
+    if deltas:
+        ref = (a.baseline if a.baseline in a._sources else a._sources[0]) if a._sources and any(
+            "source" in getattr(s, "parts", {}) for s in series) else series[0].name
+        out.append(f"Δ vs {ref}; {'higher' if a.higher_better else 'lower'} is better")
+    return "\n".join(out)
+
+
+def text_footer(series, a) -> str:
+    lines = []
+    if a.delta and a.kind in ("bar", "barh") and len(series) > 1:
+        for s in series:
+            base = baseline_of(series, s, a)
+            if base is None or base is s:
+                continue
+            parts = []
+            for x, v, b in zip(s.xs, s.ys, base.ys):
+                pct = delta_pct(v, b)
+                parts.append(f"{x} {'n/a' if pct != pct else f'{pct:+.1f}%'}")
+            lines.append(f"{s.name} vs {base.name}: " + ", ".join(parts))
+    gaps = [f"{s.name}@{x}" for s in series for x, v in zip(s.xs, s.ys) if v != v] if a.kind in ("bar", "barh") else []
+    if gaps:
+        lines.append("n/a (no data): " + ", ".join(gaps[:20]) + (" …" if len(gaps) > 20 else ""))
+    if a.err and any(s.err for s in series):
+        lines.append(f"error bars ({a.err}, n={max(getattr(s, 'runs', 0) for s in series)}) shown in pixel mode only")
+    if getattr(a, "_combined", 1) > 1 and not a.err and not a.resample and a.kind in ("bar", "barh", "line", "area"):
+        lines.append(f"note: up to {a._combined} rows share each x and were combined with {a._agg_name} "
+                     f"(--agg to change, --where COL=VAL to filter, --err for runs)")
+    total = getattr(a, "_total_series", len(series))
+    if total > len(series):
+        lines.append(f"showing {len(series)} of {total} series (largest by total; --max-series to change)")
+    if any(s.lo is not None for s in series):
+        lines.append(f"band ({a.band}) shown in pixel mode only")
+    if a.note:
+        lines.append(a.note)
+    return "\n".join(lines)
+
+
+def render_text(series, xkind, a, cols, rows, theme) -> str:
+    import plotext as plt
+    plt.clear_figure()
+    plt.plotsize(cols, rows)
+    plt.theme("clear")
+    if a.title:
+        plt.title(a.title)
+    if a.xlabel:
+        plt.xlabel(a.xlabel)
+    if a.ylabel:
+        plt.ylabel(a.ylabel)
+    colors = [_rgb(c) for c in PALETTE]
+    k = a.kind
+    if k == "heatmap":
+        return _heatmap_text(a, cols)
+    if k == "hist":
+        for i, s in enumerate(series):
+            plt.hist(s.ys, bins=a.bins, label=s.name if len(series) > 1 else None, color=colors[i % len(colors)])
+    elif k == "pctl":
+        maxx = 0.0
+        for i, s in enumerate(series):
+            sv = sorted(s.ys)
+            top = math.log10(max(len(sv), 2))
+            maxx = max(maxx, top)
+            xs = [top * j / 200 for j in range(201)]
+            plt.plot(xs, [quantile(sv, 1 - 10 ** -x) for x in xs], label=s.name if len(series) > 1 else None,
+                     color=colors[i % len(colors)], marker="braille")
+        ticks = [q for q in (0, 0.5, 0.9, 0.99, 0.999, 0.9999, 0.99999) if -math.log10(1 - q) <= maxx + 1e-9]
+        plt.xticks([-math.log10(1 - q) for q in ticks], [f"p{q * 100:g}" for q in ticks])
+    elif k in ("bar", "barh"):
+        labels = [str(x) for x in series[0].xs]
+        orient = "horizontal" if k == "barh" else "vertical"
+        z = lambda ys: [0.0 if v != v else v for v in ys]
+        if len(series) == 1:
+            plt.bar(labels, z(series[0].ys), orientation=orient, color=colors[0], width=0.6)
+        else:
+            plt.multiple_bar(labels, [z(s.ys) for s in series], labels=[s.name for s in series],
+                             orientation=orient, color=colors[: len(series)])
+    else:
+        for i, s in enumerate(series):
+            if xkind == "cat":
+                xs = list(range(len(s.xs)))
+            elif xkind == "date":
+                xs = [x.timestamp() for x in s.xs]  # true time spacing, labeled below
+            else:
+                xs = s.xs
+            lbl = s.name if len(series) > 1 else None
+            fn = plt.scatter if k == "scatter" else plt.plot
+            kw = {"fillx": True} if k == "area" else {}
+            # split at NaN so gaps stay gaps
+            segs, cur = [], []
+            for xv, yv in zip(xs, s.ys):
+                if yv == yv:
+                    cur.append((xv, yv))
+                elif cur:
+                    segs.append(cur)
+                    cur = []
+            if cur:
+                segs.append(cur)
+            for seg in segs[:-1]:
+                fn([p[0] for p in seg], [p[1] for p in seg], color=colors[i % len(colors)],
+                   marker="braille" if k != "scatter" else "dot", **kw)
+            last = segs[-1] if segs else []
+            xs, ys_ = [p[0] for p in last], [p[1] for p in last]
+            fn(xs, ys_, label=lbl, color=colors[i % len(colors)], marker="braille" if k != "scatter" else "dot", **kw)
+        if a.logx and xkind == "num":
+            plt.xscale("log")
+        for x, label in parse_vlines(a, xkind, series):
+            plt.vline(x.timestamp() if isinstance(x, datetime) else x)
+        if xkind == "cat" and series:
+            labels = [str(x) for x in series[0].xs]
+            n = len(labels)
+            nt = max(2, min(n, cols // 16))
+            idx = sorted({round(i * (n - 1) / (nt - 1)) for i in range(nt)}) if n > 1 else [0]
+            plt.xticks(idx, [labels[i] for i in idx])
+        elif xkind == "date" and series:
+            allx = [x.timestamp() for s in series for x in s.xs]
+            lo_, hi_ = min(allx), max(allx)
+            span = hi_ - lo_
+            fmt = "%H:%M:%S" if span < 600 else "%H:%M" if span < 86400 else "%m-%d %H:%M"
+            nt = max(2, min(8, cols // (len(fmt) + 8)))
+            ticks = [lo_ + span * i / (nt - 1) for i in range(nt)] if span else [lo_]
+            plt.xticks(ticks, [datetime.fromtimestamp(v).strftime(fmt) for v in ticks])
+    if a.logy:
+        plt.yscale("log")
+    if a.ymin is not None or a.ymax is not None:
+        plt.ylim(a.ymin, a.ymax)
+    if a.hline is not None:
+        plt.hline(a.hline)
+    return plt.build()
+
+
+def _rgb(h):
+    return tuple(int(h[j:j + 2], 16) for j in (1, 3, 5))
+
+
+def _heatmap_text(a, cols) -> str:
+    xl, yl, grid = heatmap_grid(a)
+    finite = [v for row in grid for v in row if not math.isnan(v)]
+    lo, hi = (min(finite), max(finite)) if finite else (0, 1)
+    labw = min(16, max(len(y) for y in yl))
+    cw = max(4, min(8, (cols - labw - 2) // max(1, len(xl))))
+    import matplotlib
+    cmap = matplotlib.colormaps[a.cmap]
+    out = [" " * (labw + 1) + "".join(x[:cw - 1].ljust(cw) for x in xl)]
+    for y, row in zip(yl, grid):
+        line = y[:labw].rjust(labw) + " "
+        for v in row:
+            if math.isnan(v):
+                line += " " * cw
+            else:
+                r, g, b, _ = cmap((v - lo) / ((hi - lo) or 1))
+                fg = "30" if (0.299 * r + 0.587 * g + 0.114 * b) > 0.55 else "97"
+                cell = eng(v)[: cw - 1].rjust(cw - 1) + " "
+                line += f"\x1b[48;2;{int(r*255)};{int(g*255)};{int(b*255)};{fg}m{cell}\x1b[0m"
+        out.append(line)
+    out.append(f"{'':>{labw}} min {eng(lo)}  max {eng(hi)}  ({a.cmap})")
+    return "\n".join(out)
+
+
+# ----------------------------------------------------------------------------- main loop
+
+def load(a) -> Table:
+    t = _load(a)
+    for cond in a.where or []:
+        m = re.fullmatch(r"\s*([^!=]+?)\s*(!=|=)\s*(.*)", cond)
+        if not m:
+            raise SystemExit(f"tviz: bad --where {cond!r}; use COL=VALUE or COL!=VALUE (VALUE may be a|b|c)")
+        col, op, val = m.groups()
+        t.column(col)  # validates the name
+        allowed = set(val.split("|"))
+        t.rows = [r for r in t.rows if (str(r.get(col)) in allowed) == (op == "=")]
+    if not t.rows:
+        raise RuntimeError("no rows left after --where" if a.where else "no data")
+    return t
+
+
+def _load(a) -> Table:
+    if a.cmd:
+        p = subprocess.run(a.cmd, shell=True, capture_output=True, text=True)
+        if p.returncode != 0 and not p.stdout.strip():
+            raise RuntimeError(f"--cmd exited {p.returncode}: {p.stderr.strip()[:300]}")
+        text = p.stdout
+    elif not a.data or a.data == ["-"]:
+        if a._stdin_cache is None:
+            if sys.stdin.isatty():
+                raise SystemExit("tviz: give a data file, '-' with piped input, or --cmd")
+            a._stdin_cache = sys.stdin.read()
+        text = a._stdin_cache
+    else:
+        tables = []
+        for label, path in labels_for(a.data):
+            with open(os.path.expanduser(path), encoding="utf-8", errors="replace") as f:
+                tables.append((label, parse(f.read(), a.format, a.sep)))
+        if len(tables) == 1:
+            t = tables[0][1]
+        else:  # several files: one arm each, in a "source" column
+            cols = ["source"] + [c for _, tb in tables for c in tb.cols]
+            cols = list(dict.fromkeys(cols))
+            rows = [{"source": label, **r} for label, tb in tables for r in tb.rows]
+            t = Table(cols, rows)
+            t.hint_group = "source"
+            t.hint_ylabel = tables[0][1].hint_ylabel
+        _apply_hint(a, t)
+        return t
+    t = parse(text, a.format, a.sep)
+    _apply_hint(a, t)
+    return t
+
+
+def parse_dur(spec: str) -> float:
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)\s*", spec or "")
+    if not m:
+        raise SystemExit(f"tviz: bad duration {spec!r}; use e.g. 500ms, 10s, 1m, 5m, 1h, 1d")
+    return float(m.group(1)) * {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+# stems that say nothing about the run; label those files by their directory instead
+_GENERIC_STEMS = {"data", "out", "output", "queries", "report", "result", "results", "metrics", "stats", "summary", "upserts"}
+
+
+def labels_for(specs: list[str]) -> list[tuple[str, str]]:
+    """[(label, path)] for LABEL=PATH or PATH specs. An unlabeled file is named by its stem, or by its
+    parent directory when the stem is generic or shared with another file, or by its path if that collides too."""
+    out = []
+    for spec in specs:
+        if "=" in spec and not os.path.exists(os.path.expanduser(spec)):
+            label, path = spec.split("=", 1)
+            out.append((label, path, None))
+            continue
+        path = os.path.expanduser(spec)
+        stem = os.path.splitext(os.path.basename(path))[0]
+        parent = os.path.basename(os.path.dirname(os.path.abspath(path)))
+        out.append((parent if stem in _GENERIC_STEMS else stem, spec, (stem, parent)))
+    auto = [lab for lab, _, alt in out if alt]
+    res = []
+    for lab, path, alt in out:
+        if alt and auto.count(lab) > 1:
+            parents = [a[1] for _, _, a in out if a]
+            lab = alt[1] if parents.count(alt[1]) == 1 else path
+        res.append((lab, path))
+    return res
+
+
+def _apply_hint(a, t: Table):
+    if t.hint_ylabel and not a.ylabel:
+        a.ylabel = t.hint_ylabel
+    if t.hint_band and not a.band and all(c in t.cols for c in t.hint_band.split(",")):
+        a.band = t.hint_band
+    a._sources = list(dict.fromkeys(r.get("source") for r in t.rows)) if t.hint_group == "source" else []
+    if t.hint_group and t.hint_group in t.cols:
+        if not a.group:
+            a.group = t.hint_group
+        elif t.hint_group == "source" and "source" not in group_cols(a):
+            a.group = "source," + a.group
+
+
+def draw(a, tty: Tty, status: str = "") -> str:
+    t = load(a)
+    a._table = t
+    rows, cols, xp, yp = term_size()
+    if a.width:
+        cols = min(cols, a.width)
+    if a.height:
+        rows = min(rows, a.height)
+    reserve = 1 if a.hold or a.watch else 0
+    xkind = "num"
+    plot_rows = max(5, rows - reserve)
+
+    if a.kind == "table":
+        body, summary = render_table(t, a, cols), f"{len(t.rows)} rows"
+        series = []
+    elif a.kind == "heatmap":
+        series, summary = [], f"{len(t.rows)} rows"
+    elif a.kind == "stats":
+        series, xkind = build_series(t, a)
+        body, summary = render_stats(series, a, cols), f"{len(series)} series"
+    else:
+        series, xkind = build_series(t, a)
+        if not series or not any(s.ys for s in series):
+            raise RuntimeError("no numeric points to plot")
+        summary = f"{len(series)} series · {sum(len(s.ys) for s in series)} pts"
+        if a.err:
+            summary += f" · mean ± {a.err}"
+        if getattr(a, "_total_series", 0) > len(series):
+            summary += f" · top {len(series)} of {a._total_series} series"
+        if a.resample:
+            summary += f" · {a._agg_name} per {a.resample}"
+        elif getattr(a, "_combined", 1) > 1 and not a.err:
+            summary += f" · {a._agg_name} of ≤{a._combined} rows per point"
+
+    use_kitty = a._kitty and a.kind not in TEXT_ONLY
+    if a.out and a.kind not in TEXT_ONLY:
+        png = render_png(series, xkind, a, 1600, 900, 27, a._theme)
+        with open(a.out, "wb") as f:
+            f.write(png)
+
+    if a.hold or a.watch:
+        sys.stdout.write("\x1b[H\x1b[2J")
+    if use_kitty:
+        cell_w = xp / cols if xp else 8
+        cell_h = yp / rows if yp else 16
+        scale = float(os.environ.get("TVIZ_SCALE", "2" if sys.platform == "darwin" else "1"))
+        png = render_png(series, xkind, a,
+                         int(cell_w * cols), int(cell_h * plot_rows), cell_h, a._theme, scale, transparent=True)
+        log_draw(rows=rows, cols=cols, xpix=xp, ypix=yp, cell_w=round(cell_w, 2), cell_h=round(cell_h, 2),
+                 plot_rows=plot_rows, png_w=struct.unpack(">I", png[16:20])[0], png_h=struct.unpack(">I", png[20:24])[0])
+        kitty_show(png, cols, plot_rows, fullscreen=bool(a.hold or a.watch))
+        if not (a.hold or a.watch):
+            sys.stdout.write("\n" * plot_rows)
+    else:
+        if a.kind == "spark":
+            body = render_spark(series, cols)
+        elif a.kind not in ("table", "stats"):
+            foot = text_footer(series, a)
+            body = render_text(series, xkind, a, cols, plot_rows - (foot.count("\n") + 1 if foot else 0), a._theme)
+            if foot:
+                body += "\n" + foot
+        emit(body + "\n")
+    if a.hold or a.watch:
+        keys = "q quit · r redraw" + (f" · every {a.watch:g}s" if a.watch else "")
+        line = f" tviz {a.kind} · {summary} · {datetime.now():%H:%M:%S} · {keys} {status}"
+        sys.stdout.write(f"\x1b[{rows};1H\x1b[2K\x1b[2m{line[:cols - 1]}\x1b[0m")
+    sys.stdout.flush()
+    return summary
+
+
+ANSI = None
+
+
+def emit(text: str):
+    """Write text; drop color codes when stdout isn't a terminal (agent capture, pipes, files)."""
+    global ANSI
+    if not sys.stdout.isatty() and not os.environ.get("FORCE_COLOR"):
+        import re
+        ANSI = ANSI or re.compile(r"\x1b\[[0-9;]*m")
+        text = ANSI.sub("", text)
+    sys.stdout.write(text)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="tviz", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("kind", choices=KINDS)
+    p.add_argument("data", nargs="*",
+                   help="file(s), or '-' for stdin. Several files compare arms: LABEL=PATH (or PATH; label = file "
+                        "stem, or parent dir for queries.csv/report.json) adds a 'source' column used as the series")
+    p.add_argument("-x", help="x / category column (default: first column if non-numeric or time-like, else row index)")
+    p.add_argument("-y", help="comma-separated value columns (default: all numeric columns)")
+    p.add_argument("-z", help="heatmap value column (long format with -x and -y)")
+    p.add_argument("-g", "--group", help="long format: split one -y column into a series per value of this column")
+    p.add_argument("--where", action="append", metavar="COL=VAL",
+                   help="keep rows where COL=VAL (or COL!=VAL; VAL may be a|b|c); repeatable")
+    p.add_argument("--format", default="auto", choices=["auto", "csv", "tsv", "json", "jsonl", "numbers"])
+    p.add_argument("--sep", help="CSV delimiter (default: sniffed)")
+    p.add_argument("--title")
+    p.add_argument("--xlabel")
+    p.add_argument("--ylabel")
+    p.add_argument("--logy", action="store_true", help="log scale on the value axis")
+    p.add_argument("--ymin", type=float)
+    p.add_argument("--ymax", type=float)
+    p.add_argument("--hline", type=float, help="draw a reference line (SLO, threshold) at this value")
+    p.add_argument("--bins", type=int, default=30)
+    p.add_argument("--top", type=int, help="bar: keep the N largest categories")
+    p.add_argument("--sort", action="store_true", help="bar: sort categories by value, descending")
+    p.add_argument("--agg", choices=list(AGGS) + ["rate"],
+                   help="combine repeated x values (runs): bar default sum (mean with --err); line default mean")
+    p.add_argument("--err", choices=["std", "minmax", "ci95"],
+                   help="error bars over repeated x values (benchmark runs); implies --agg mean")
+    p.add_argument("--delta", action="store_true", help="bar: label each series with %% change vs the baseline series")
+    p.add_argument("--baseline", help="series to compare against (default: first series)")
+    p.add_argument("--higher-better", action="store_true",
+                   help="color deltas for throughput-like metrics (default: lower is better, like latency)")
+    p.add_argument("--logx", action="store_true", help="log scale x axis (concurrency / size sweeps)")
+    p.add_argument("--vline", action="append", metavar="X[=LABEL]",
+                   help="vertical marker at X (deploy, incident, config change); repeatable")
+    p.add_argument("--note", help="provenance footer: revision, host, command, dataset")
+    p.add_argument("--resample", metavar="DUR",
+                   help="time series: bucket into DUR (500ms, 10s, 1m, 1h) using --agg (mean default; p50..p999, max, "
+                        "sum, count, rate = events/s). Turns per-event rows (one per query) into a series")
+    p.add_argument("--band", help="shaded band: two columns 'LO,HI', or with --resample a range like p5-p95 / min-max")
+    p.add_argument("--rolling", type=int, help="moving average over N points (after --resample)")
+    p.add_argument("--rate", action="store_true", help="counter -> per-second rate (resets dropped)")
+    p.add_argument("--relative", action="store_true",
+                   help="x = seconds since each series' first point: overlay runs that started at different times")
+    p.add_argument("--no-gaps", action="store_true", help="bridge missing data instead of breaking the line")
+    p.add_argument("--last", type=int, help="keep only the last N points (rolling window)")
+    p.add_argument("--max-series", type=int, default=10)
+    p.add_argument("--cmap", default="viridis", help="heatmap colormap (viridis, magma, RdBu_r, ...)")
+    p.add_argument("--render", default="auto", choices=["auto", "kitty", "text"])
+    p.add_argument("--theme", default="auto", choices=["auto", "dark", "light"])
+    p.add_argument("--width", type=int, help="max columns to use")
+    p.add_argument("--height", type=int, help="max rows to use (default: whole pane in --hold, else 24)")
+    p.add_argument("--hold", action="store_true", help="stay open; redraw on resize; r redraws/reloads, q quits")
+    p.add_argument("--watch", type=float, help="reload data (file or --cmd) every N seconds")
+    p.add_argument("--cmd", help="shell command whose stdout is the data (re-run on each --watch tick)")
+    p.add_argument("--out", help="also save a PNG to this path")
+    a = p.parse_args(argv)
+    a._stdin_cache = None
+    a._sources = []
+    if not (a.hold or a.watch) and a.height is None:
+        a.height = 24
+
+    with Tty() as tty:
+        a._kitty = a.render == "kitty" or (a.render == "auto" and detect_kitty(tty))
+        a._theme = a.theme if a.theme != "auto" else detect_theme(tty)
+
+        if not (a.hold or a.watch):
+            draw(a, tty)
+            return 0
+
+        resized = {"at": 0.0}
+        signal.signal(signal.SIGWINCH, lambda *_: resized.__setitem__("at", time.time()))
+        sys.stdout.write("\x1b[?25l")  # hide cursor
+        sys.stdout.flush()
+        # A new Rex pane starts at a placeholder 80x24 and gets its real size a moment later.
+        # Wait for that resize (or for the size to stop changing) before the first draw.
+        start, last = time.time(), term_size()[:2]
+        while time.time() - start < 1.5:
+            time.sleep(0.05)
+            cur = term_size()[:2]
+            if resized["at"] or cur != last:
+                time.sleep(0.1)  # let a burst of resizes settle
+                break
+            if cur != (24, 80) and time.time() - start > 0.3:
+                break
+        resized["at"] = 0.0
+        try:
+            next_tick = 0.0
+            while True:
+                now = time.time()
+                # Redraw 150 ms after the last resize signal, so dragging a split redraws once.
+                if (resized["at"] and now - resized["at"] > 0.15) or now >= next_tick:
+                    resized["at"] = 0.0
+                    try:
+                        draw(a, tty)
+                    except (SystemExit, RuntimeError, OSError, ValueError, KeyError, json.JSONDecodeError) as e:
+                        rows, cols, _, _ = term_size()
+                        sys.stdout.write(f"\x1b[H\x1b[2J\x1b_Ga=d,d=A,q=2\x1b\\tviz: error: {e}\n\n"
+                                         f"\x1b[{rows};1H\x1b[2m q quit · r retry\x1b[0m")
+                        sys.stdout.flush()
+                    next_tick = now + a.watch if a.watch else float("inf")
+                # Never block indefinitely: Python resumes select() after SIGWINCH, so a resize
+                # would otherwise go unnoticed until the next keypress.
+                k = tty.key(max(0.02, min(0.1, next_tick - time.time())))
+                if k and k[0] in "qQ\x03\x1b":
+                    break
+                if k and k[0] in "rR":
+                    next_tick = 0.0
+        finally:
+            sys.stdout.write("\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?25h\x1b[H\x1b[2J")
+            sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (RuntimeError, ValueError, KeyError, OSError, json.JSONDecodeError) as e:
+        print(f"tviz: error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except BrokenPipeError:
+        sys.exit(0)

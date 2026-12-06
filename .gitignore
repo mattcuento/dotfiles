@@ -35,6 +35,7 @@
 .claude/skills/*
 !.claude/skills/gh-stack/
 !.claude/skills/jj/
+!.claude/skills/termviz/
 
 .codex/*
 !.codex/skills/
