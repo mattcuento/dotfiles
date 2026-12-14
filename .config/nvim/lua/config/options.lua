@@ -75,6 +75,13 @@ vim.opt.foldlevel = 99 -- start with all folds open
 
 vim.opt.splitbelow = true -- horizontal splits go below
 vim.opt.splitright = true -- vertical splits go right
+-- LazyVim's splitkeep=screen keeps the text still when a window is resized and
+-- moves the cursor to fit. neorex resizes every new split to its Rex pane right
+-- after copying the view, so with "screen" a split lands lines away from where
+-- you were. Keep the cursor instead.
+if vim.g.neorex then
+    vim.opt.splitkeep = "cursor"
+end
 
 vim.opt.wildmenu = true -- tab completion
 vim.opt.wildmode = "longest:full,full" -- complete longest common match, full completion list, cycle through with Tab
