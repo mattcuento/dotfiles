@@ -17,6 +17,28 @@ end
 
 vim.g.neorex_config = { ui = { select = "rex", input = "rex" } }
 
+-- Additions to the neorex colorscheme. Colors are palette indices (ctermfg
+-- only), like the rest of the scheme, so they follow Rex's theme.
+--   PmenuSel: the scheme draws the selected completion item in reverse video,
+--     a glaring full-width bar on a dark theme. Use the selection color.
+--   Dashboard*: the scheme has none, so the splash was all plain text. Picked
+--     to echo gruvbox's dashboard colors.
+local YELLOW, BLUE, MAGENTA, CYAN, GREY = 3, 4, 5, 6, 8
+vim.api.nvim_create_autocmd("ColorScheme", {
+    pattern = "neorex",
+    callback = function()
+        local hl = function(name, spec)
+            vim.api.nvim_set_hl(0, name, spec)
+        end
+        hl("PmenuSel", { link = "Visual" })
+        hl("DashboardHeader", { ctermfg = CYAN })
+        hl("DashboardIcon", { ctermfg = BLUE })
+        hl("DashboardDesc", { ctermfg = YELLOW })
+        hl("DashboardKey", { ctermfg = MAGENTA, bold = true })
+        hl("DashboardFooter", { ctermfg = GREY, italic = true })
+    end,
+})
+
 local function pick(name, opts)
     return function()
         require("neorex.pick")[name](type(opts) == "function" and opts() or opts)
@@ -30,6 +52,43 @@ local function root()
 end
 
 return {
+    {
+        -- Match the neorex colorscheme (lua/plugins/gruvbox.lua). The theme's
+        -- middle section has no background, so separator glyphs would show as
+        -- stray triangles.
+        "nvim-lualine/lualine.nvim",
+        optional = true,
+        opts = function(_, opts)
+            opts.options = opts.options or {}
+            opts.options.theme = "neorex"
+            opts.options.section_separators = { left = "", right = "" }
+        end,
+    },
+    {
+        -- neorex opens noice's command line popup in a Rex floating pane, which
+        -- has its own frame, so noice's border would draw a second box inside
+        -- it. Drop noice's border (and the "Cmdline" title that lives on it).
+        "folke/noice.nvim",
+        optional = true,
+        opts = function(_, opts)
+            opts.views = vim.tbl_deep_extend("force", opts.views or {}, {
+                cmdline_popup = { border = { style = "none", padding = { 0, 1 } } },
+            })
+        end,
+    },
+    {
+        -- blink draws its scrollbar as a one-column window at the menu's right
+        -- edge, and neorex paints the thumb's color across the rest of the row
+        -- (a wide gray bar beside the menu). Go without the scrollbar.
+        "saghen/blink.cmp",
+        optional = true,
+        opts = {
+            completion = {
+                menu = { scrollbar = false },
+                documentation = { window = { scrollbar = false } },
+            },
+        },
+    },
     {
         "folke/snacks.nvim",
         -- stylua: ignore
