@@ -39,6 +39,10 @@ require("lazy").setup({
     }, -- automatically check for plugin updates
     performance = {
         rtp = {
+            -- neorex puts its runtime (neorex.pick, its colorscheme) on 'runtimepath'
+            -- before init.lua runs; keep it when lazy.nvim rebuilds the path. Unset,
+            -- so this adds nothing, outside neorex.
+            paths = { vim.g.neorex_runtime },
             -- disable some rtp plugins
             disabled_plugins = {
                 "gzip",
