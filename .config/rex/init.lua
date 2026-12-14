@@ -94,3 +94,8 @@ rex.bind("ctrl+cmd+t", "agent_tab")
 require("tab-status")
 rex.bind("ctrl+cmd+u", "tab_seen_toggle")
 -- rex-tab-status: end
+
+-- neorex (Neovim with each window as a Rex pane) writes its Rex actions here
+-- each time it starts and keeps them in step with the installed neorex. They
+-- let Neovim use Rex's command palette for vim.ui.select/input and pickers.
+pcall(dofile, os.getenv("HOME") .. "/.local/state/neorex/rex.lua")
