@@ -55,8 +55,7 @@ rex.bind(NAV .. "+r", "client.tab.rename")
 rex.bind(NAV .. "+shift+r", "session.rename")
 
 -- New floating pane on cmd+alt+p, matching Rex's other floating shortcuts
--- (cmd+alt+m minimize, etc.) instead of the default ctrl+cmd+p.
-rex.unbind("ctrl+cmd+p")
+-- (cmd+alt+m minimize, etc.).
 rex.bind("cmd+alt+p", "pane.new_floating")
 
 -- Remove Rex's default keys for actions rebound above, so each action has one key.
