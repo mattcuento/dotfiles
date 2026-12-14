@@ -24,6 +24,7 @@ if status is-interactive
 end
 
 abbr -a -- vim nvim
+abbr -a -- nrex neorex
 abbr -a -- ls eza
 abbr -a -- cat bat
 abbr -a -- cd z

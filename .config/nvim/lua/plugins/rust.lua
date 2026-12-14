@@ -24,6 +24,12 @@ return {
                                 buildScripts = { enable = true },
                             },
                             procMacro = { enable = true },
+                            -- Find-references skips test functions and `use` lines. To see them:
+                            -- `:RustAnalyzer config { references = { excludeTests = false } }`
+                            references = {
+                                excludeTests = true,
+                                excludeImports = true,
+                            },
                             -- `cargo check` on save (clippy is much slower on turbopuffer).
                             checkOnSave = true,
                             files = {

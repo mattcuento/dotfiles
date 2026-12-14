@@ -74,6 +74,11 @@ return {
             opts.views = vim.tbl_deep_extend("force", opts.views or {}, {
                 cmdline_popup = { border = { style = "none", padding = { 0, 1 } } },
             })
+            -- Hover docs and signature help are drawn inside the pane, and the
+            -- neorex colorscheme gives floats no background, so without a
+            -- border their text runs straight into the code beneath.
+            opts.presets = opts.presets or {}
+            opts.presets.lsp_doc_border = true
         end,
     },
     {

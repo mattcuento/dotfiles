@@ -99,3 +99,4 @@ rex.bind("ctrl+cmd+u", "tab_seen_toggle")
 -- each time it starts and keeps them in step with the installed neorex. They
 -- let Neovim use Rex's command palette for vim.ui.select/input and pickers.
 pcall(dofile, os.getenv("HOME") .. "/.local/state/neorex/rex.lua")
+require("tuicr-review")
