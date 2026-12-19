@@ -16,6 +16,7 @@ root-level files) into place.
 | Keyboard   | **ZSA Voyager**          | [Oryx layout](https://configure.zsa.io/voyager/layouts/ZGdl5/latest/0) |
 | GitHub CLI | **gh**                   | `.config/gh/`                      |
 | AI skills  | **Claude + Codex**       | `.claude/skills/`, `.codex/skills/` |
+| AI instructions | **Claude Code + Codex + Antigravity** | `.config/agents/AGENTS.md` |
 | Launcher   | **Raycast**              | Encrypted settings export (not tracked) |
 
 ## Structure
@@ -28,6 +29,8 @@ dotfiles/
 ├── .claude/skills/             # portable Claude skills
 ├── .codex/skills/              # portable Codex skills (not managed .system skills)
 └── .config/                    # → ~/.config/
+    ├── agents/
+    │   └── AGENTS.md           # global agent instructions (see below)
     ├── fish/                   # fish shell (lockfile-only, see below)
     │   ├── config.fish
     │   └── fish_plugins        # fisher plugin manifest
@@ -100,6 +103,13 @@ ln -s ~/.dotfiles/.claude/skills/gh-stack ~/.claude/skills/gh-stack
 ln -s ~/.dotfiles/.claude/skills/jj ~/.claude/skills/jj
 ln -s ~/.dotfiles/.codex/skills/gh-stack ~/.codex/skills/gh-stack
 ln -s ~/.dotfiles/.codex/skills/jj ~/.codex/skills/jj
+# One instructions file, read by Claude Code, Codex and Antigravity
+mkdir -p ~/.gemini ~/notes
+ln -s ~/.dotfiles/.config/agents ~/.config/agents
+ln -s ~/.config/agents/AGENTS.md ~/.claude/CLAUDE.md
+ln -s ~/.config/agents/AGENTS.md ~/.codex/AGENTS.md
+ln -s ~/.config/agents/AGENTS.md ~/.gemini/AGENTS.md
+touch ~/notes/lessons.md
 
 # 6. Install fish plugins (fisher reads fish_plugins)
 curl -sL https://raw.githubusercontent.com/jorgebucaran/fisher/main/functions/fisher.fish | source
@@ -362,6 +372,15 @@ Settings → Advanced and save the encrypted `.rayconfig` backup somewhere
 secure. On the new device, install Raycast and import that backup; it restores
 installed Store extensions, hotkeys, aliases, preferences, and other selected
 Raycast data.
+
+### Agent instructions (`.config/agents/AGENTS.md`)
+
+One file holds the global instructions for Claude Code, Codex and Antigravity.
+Each reads it through its own link (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`,
+`~/.gemini/AGENTS.md`), so edit it here only. It has its own folder because
+these agents also load an `AGENTS.md` from the folder they start in: directly
+under `~/.config` it was loaded twice in sessions started there. The lessons
+log it keeps, `~/notes/lessons.md`, is not tracked.
 
 ### Claude and Codex skills
 
